@@ -1,0 +1,13 @@
+name: Build EXE
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install pillow numpy opencv-python-headless pywin32 pyinstaller
+      - run: pyinstaller --noconsole --onefile --name ScanStudio --hidden-import win32com.client --hidden-import pythoncom --hidden-import pywintypes app.py
+      - uses: actions/upload-artifact@v4
+        with: { name: ScanStudio-exe, path: dist/ScanStudio.exe }

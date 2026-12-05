@@ -1,0 +1,7 @@
+pillow
+numpy
+opencv-python-headless
+pywin32
+rembg
+onnxruntime
+pyinstaller
