@@ -1,4 +1,4 @@
-"""ScanStudio - অফলাইন স্ক্যান, এডিট, ক্রপ, রিসাইজ ও PDF/JPG সেভ।"""
+"""ScanStudio - offline scan, edit, crop, resize and save as PDF/JPG."""
 import io
 import json
 import os
@@ -17,23 +17,23 @@ HANDLE = 7
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("ScanStudio - অফলাইন স্ক্যানার ও ইমেজ এডিটর")
+        self.title("ScanStudio - Offline Scanner & Image Editor")
         self.geometry("1280x780")
         self.minsize(1000, 640)
 
-        self.pages = []          # প্রতিটি: {"orig": PIL, "cur": PIL}
+        self.pages = []          # each: {"orig": PIL, "cur": PIL}
         self.idx = -1
-        self.history = []        # undo স্ট্যাক (বর্তমান পেজের)
+        self.history = []        # undo stack (current page)
         self.mode = "crop"       # crop | erase
-        self.crop_box = None     # ক্যানভাস কোঅর্ডিনেটে (x0,y0,x1,y1)
+        self.crop_box = None     # in canvas coordinates (x0,y0,x1,y1)
         self.drag = None
-        self.erase_mask = None   # মূল ছবির সাইজের L মাস্ক
+        self.erase_mask = None   # L mask the size of the original image
         self.brush = tk.IntVar(value=25)
         self.zoom = 1.0
         self.off = (0, 0)
         self.tkimg = None
 
-        self.session = T.ScannerSession()   # একবার বাছা স্ক্যানার সেশন জুড়ে থাকে
+        self.session = T.ScannerSession()   # a scanner chosen once stays for the whole session
         self.scanners = []                  # [(device_id, name)]
         self.profiles = self._load_profiles()
         self._build_ui()
@@ -45,22 +45,22 @@ class App(tk.Tk):
         top = ttk.Frame(self, padding=4)
         top.pack(fill="x")
         for text, cmd in [
-            ("📷 স্ক্যান", self.do_scan), ("📂 ছবি খুলুন", self.do_open),
-            ("↶ আনডু", self.undo), ("⟲ রিসেট", self.reset),
-            ("🗑 পেজ মুছুন", self.del_page),
+            ("📷 Scan", self.do_scan), ("📂 Open Image", self.do_open),
+            ("↶ Undo", self.undo), ("⟲ Reset", self.reset),
+            ("🗑 Delete Page", self.del_page),
         ]:
             ttk.Button(top, text=text, command=cmd).pack(side="left", padx=2)
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=6)
-        ttk.Button(top, text="💾 JPG সেভ", command=self.save_jpg).pack(side="left", padx=2)
-        ttk.Button(top, text="📄 PDF সেভ (সব পেজ)", command=self.save_pdf).pack(side="left", padx=2)
+        ttk.Button(top, text="💾 Save JPG", command=self.save_jpg).pack(side="left", padx=2)
+        ttk.Button(top, text="📄 Save PDF (all pages)", command=self.save_pdf).pack(side="left", padx=2)
 
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True)
 
-        # বাম: পেজ লিস্ট
+        # left: page list
         left = ttk.Frame(body, width=150)
         body.add(left, weight=0)
-        ttk.Label(left, text="পেজসমূহ").pack(anchor="w", padx=4)
+        ttk.Label(left, text="Pages").pack(anchor="w", padx=4)
         self.listbox = tk.Listbox(left, exportselection=False, width=16)
         self.listbox.pack(fill="both", expand=True, padx=4, pady=2)
         self.listbox.bind("<<ListboxSelect>>", self._on_select)
@@ -69,7 +69,7 @@ class App(tk.Tk):
         ttk.Button(mv, text="▲", width=4, command=lambda: self.move_page(-1)).pack(side="left")
         ttk.Button(mv, text="▼", width=4, command=lambda: self.move_page(1)).pack(side="left", padx=2)
 
-        # মাঝ: ক্যানভাস
+        # middle: canvas
         mid = ttk.Frame(body)
         body.add(mid, weight=1)
         self.canvas = tk.Canvas(mid, bg="#2b2b2b", highlightthickness=0, cursor="crosshair")
@@ -78,10 +78,10 @@ class App(tk.Tk):
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._motion)
         self.canvas.bind("<ButtonRelease-1>", self._release)
-        self.status = ttk.Label(mid, text="স্ক্যান করুন অথবা ছবি খুলুন", anchor="w")
+        self.status = ttk.Label(mid, text="Scan or open an image to begin", anchor="w")
         self.status.pack(fill="x")
 
-        # ডান: টুলস
+        # right: tools
         right = ttk.Frame(body, width=290)
         body.add(right, weight=0)
         nb = ttk.Notebook(right)
@@ -91,12 +91,12 @@ class App(tk.Tk):
         self._tab_ai(nb)
         self._tab_resize(nb)
 
-    # ------------------------------------------------------------ স্ক্যান ট্যাব ও প্রোফাইল
+    # ------------------------------------------------------------ scan tab and profiles
     PROFILE_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ScanStudio", "profiles.json")
     DEFAULT_PROFILES = {
-        "ডকুমেন্ট A4 - সাদা-কালো 200dpi": {"color": "সাদা-কালো", "dpi": 200, "paper": "A4", "source": "ফ্ল্যাটবেড (গ্লাস)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": True},
-        "ডকুমেন্ট A4 - রঙিন 200dpi": {"color": "রঙিন", "dpi": 200, "paper": "A4", "source": "ফ্ল্যাটবেড (গ্লাস)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": False},
-        "ছবি 4x6 - 300dpi": {"color": "রঙিন", "dpi": 300, "paper": "ছবি 4x6", "source": "ফ্ল্যাটবেড (গ্লাস)", "use_dialog": False, "auto_crop": False, "deskew": False, "clean": False},
+        "Document A4 - B&W 200dpi": {"color": "Black & White", "dpi": 200, "paper": "A4", "source": "Flatbed (glass)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": True},
+        "Document A4 - Color 200dpi": {"color": "Color", "dpi": 200, "paper": "A4", "source": "Flatbed (glass)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": False},
+        "Photo 4x6 - 300dpi": {"color": "Color", "dpi": 300, "paper": "Photo 4x6", "source": "Flatbed (glass)", "use_dialog": False, "auto_crop": False, "deskew": False, "clean": False},
     }
 
     def _load_profiles(self):
@@ -115,34 +115,34 @@ class App(tk.Tk):
             with open(self.PROFILE_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.profiles, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            messagebox.showerror("ত্রুটি", f"প্রোফাইল সেভ হয়নি: {e}")
+            messagebox.showerror("Error", f"Could not save profile: {e}")
 
     def _tab_scan(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="📷 স্ক্যান")
+        nb.add(f, text="📷 Scan")
 
-        ttk.Label(f, text="স্ক্যানার (একবার বাছলেই হবে)", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Scanner (choose once)", font=("", 10, "bold")).pack(anchor="w")
         self.scanner_var = tk.StringVar()
         self.scanner_cb = ttk.Combobox(f, textvariable=self.scanner_var, state="readonly")
         self.scanner_cb.pack(fill="x", pady=2)
         self.scanner_cb.bind("<<ComboboxSelected>>", self._on_scanner)
         r = ttk.Frame(f)
         r.pack(fill="x")
-        ttk.Button(r, text="🔄 রিফ্রেশ", command=self.refresh_scanners).pack(side="left")
+        ttk.Button(r, text="🔄 Refresh", command=self.refresh_scanners).pack(side="left")
         self.scanner_lbl = ttk.Label(r, text="", foreground="#0a7d2c")
         self.scanner_lbl.pack(side="left", padx=6)
 
         ttk.Separator(f).pack(fill="x", pady=8)
-        ttk.Label(f, text="স্ক্যান প্রোফাইল", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Scan Profile", font=("", 10, "bold")).pack(anchor="w")
         self.profile_var = tk.StringVar()
         self.profile_cb = ttk.Combobox(f, textvariable=self.profile_var, state="readonly")
         self.profile_cb.pack(fill="x", pady=2)
         self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile)
 
-        self.p_color = tk.StringVar(value="রঙিন")
+        self.p_color = tk.StringVar(value="Color")
         self.p_dpi = tk.StringVar(value="200")
         self.p_paper = tk.StringVar(value="A4")
-        self.p_source = tk.StringVar(value="ফ্ল্যাটবেড (গ্লাস)")
+        self.p_source = tk.StringVar(value="Flatbed (glass)")
         self.p_dialog = tk.BooleanVar(value=False)
         self.p_crop = tk.BooleanVar(value=False)
         self.p_deskew = tk.BooleanVar(value=False)
@@ -153,24 +153,24 @@ class App(tk.Tk):
             r.pack(fill="x", pady=1)
             ttk.Label(r, text=label, width=9).pack(side="left")
             widget(r).pack(side="left", fill="x", expand=True)
-        row("রঙ", lambda p: ttk.Combobox(p, textvariable=self.p_color, values=list(T.COLOR_MODES), state="readonly"))
+        row("Color", lambda p: ttk.Combobox(p, textvariable=self.p_color, values=list(T.COLOR_MODES), state="readonly"))
         row("DPI", lambda p: ttk.Combobox(p, textvariable=self.p_dpi, values=["100", "150", "200", "300", "400", "600", "1200"]))
-        row("কাগজ", lambda p: ttk.Combobox(p, textvariable=self.p_paper, values=list(T.PAPER_INCH), state="readonly"))
-        row("সোর্স", lambda p: ttk.Combobox(p, textvariable=self.p_source, values=list(T.SOURCES), state="readonly"))
-        ttk.Checkbutton(f, text="স্ক্যানারের নিজস্ব ডায়ালগ ব্যবহার (উপরের সেটিং বাদ)", variable=self.p_dialog).pack(anchor="w", pady=(4, 0))
-        ttk.Label(f, text="স্ক্যানের পর স্বয়ংক্রিয়ভাবে:", foreground="#666").pack(anchor="w", pady=(6, 0))
-        ttk.Checkbutton(f, text="অটো ডকুমেন্ট ক্রপ", variable=self.p_crop).pack(anchor="w")
-        ttk.Checkbutton(f, text="অটো সোজা (Deskew)", variable=self.p_deskew).pack(anchor="w")
-        ttk.Checkbutton(f, text="ছায়া দূর / ক্লিন", variable=self.p_clean).pack(anchor="w")
+        row("Paper", lambda p: ttk.Combobox(p, textvariable=self.p_paper, values=list(T.PAPER_INCH), state="readonly"))
+        row("Source", lambda p: ttk.Combobox(p, textvariable=self.p_source, values=list(T.SOURCES), state="readonly"))
+        ttk.Checkbutton(f, text="Use the scanner's own dialog (ignores settings above)", variable=self.p_dialog).pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, text="Automatically after scanning:", foreground="#666").pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(f, text="Auto document crop", variable=self.p_crop).pack(anchor="w")
+        ttk.Checkbutton(f, text="Auto straighten (Deskew)", variable=self.p_deskew).pack(anchor="w")
+        ttk.Checkbutton(f, text="Remove shadows / clean", variable=self.p_clean).pack(anchor="w")
 
         r = ttk.Frame(f)
         r.pack(fill="x", pady=6)
-        ttk.Button(r, text="💾 প্রোফাইল সেভ", command=self.save_profile).pack(side="left")
-        ttk.Button(r, text="🗑 মুছুন", command=self.delete_profile).pack(side="left", padx=4)
+        ttk.Button(r, text="💾 Save Profile", command=self.save_profile).pack(side="left")
+        ttk.Button(r, text="🗑 Delete", command=self.delete_profile).pack(side="left", padx=4)
 
-        big = ttk.Button(f, text="📷  স্ক্যান শুরু করুন", command=self.do_scan)
+        big = ttk.Button(f, text="📷  Start Scan", command=self.do_scan)
         big.pack(fill="x", pady=(8, 0), ipady=6)
-        ttk.Label(f, text="একই সেটিংয়ে বারবার স্ক্যান করলে স্ক্যানার আর জিজ্ঞেস করবে না",
+        ttk.Label(f, text="Scanning repeatedly will not ask for the scanner again",
                   foreground="#666", wraplength=250).pack(anchor="w", pady=2)
         self._refresh_profile_list(select=next(iter(self.profiles)))
 
@@ -182,10 +182,10 @@ class App(tk.Tk):
             self._apply_profile(self.profiles[select])
 
     def _apply_profile(self, p):
-        self.p_color.set(p.get("color", "রঙিন"))
+        self.p_color.set(p.get("color", "Color"))
         self.p_dpi.set(str(p.get("dpi", 200)))
         self.p_paper.set(p.get("paper", "A4"))
-        self.p_source.set(p.get("source", "ফ্ল্যাটবেড (গ্লাস)"))
+        self.p_source.set(p.get("source", "Flatbed (glass)"))
         self.p_dialog.set(bool(p.get("use_dialog", False)))
         self.p_crop.set(bool(p.get("auto_crop", False)))
         self.p_deskew.set(bool(p.get("deskew", False)))
@@ -208,7 +208,7 @@ class App(tk.Tk):
 
     def save_profile(self):
         from tkinter import simpledialog
-        name = simpledialog.askstring("প্রোফাইল সেভ", "প্রোফাইলের নাম দিন (একই নাম দিলে আপডেট হবে):",
+        name = simpledialog.askstring("Save Profile", "Profile name (same name updates it):",
                                       initialvalue=self.profile_var.get(), parent=self)
         if not name or not name.strip():
             return
@@ -219,56 +219,56 @@ class App(tk.Tk):
 
     def delete_profile(self):
         name = self.profile_var.get()
-        if name in self.profiles and messagebox.askyesno("মুছুন", f"'{name}' প্রোফাইল মুছবেন?"):
+        if name in self.profiles and messagebox.askyesno("Delete", f"Delete profile '{name}'?"):
             del self.profiles[name]
             if not self.profiles:
                 self.profiles = json.loads(json.dumps(self.DEFAULT_PROFILES))
             self._save_profiles()
             self._refresh_profile_list(select=next(iter(self.profiles)))
 
-    # --- স্ক্যানার সিলেকশন (সেশনে একবার)
+    # --- scanner selection (once per session)
     def refresh_scanners(self):
         try:
             self.scanners = T.ScannerSession.list_scanners()
         except ImportError:
-            self.scanner_lbl.config(text="pywin32 নেই", foreground="#c00")
+            self.scanner_lbl.config(text="pywin32 missing", foreground="#c00")
             return
         except Exception as e:
             self.scanners = []
-            self.scanner_lbl.config(text="স্ক্যানার খোঁজা যায়নি", foreground="#c00")
+            self.scanner_lbl.config(text="Could not search for scanners", foreground="#c00")
             return
         names = [n for _, n in self.scanners]
         self.scanner_cb["values"] = names
         if not names:
             self.scanner_var.set("")
-            self.scanner_lbl.config(text="কোনো স্ক্যানার পাওয়া যায়নি", foreground="#c00")
+            self.scanner_lbl.config(text="No scanner found", foreground="#c00")
             return
-        # আগে বাছা স্ক্যানার থাকলে সেটিই রাখি; একটিমাত্র থাকলে নিজে থেকে বাছি
+        # keep the previously chosen scanner; auto-select if there is only one
         if self.session.name in names:
             self.scanner_var.set(self.session.name)
         elif len(names) == 1:
             self.scanner_var.set(names[0])
             self._on_scanner()
-        self.scanner_lbl.config(text=f"{len(names)}টি পাওয়া গেছে", foreground="#0a7d2c")
+        self.scanner_lbl.config(text=f"{len(names)} found", foreground="#0a7d2c")
 
     def _on_scanner(self, _=None):
         for did, name in self.scanners:
             if name == self.scanner_var.get():
                 self.session.select(did, name)
-                self.scanner_lbl.config(text="✔ নির্বাচিত", foreground="#0a7d2c")
+                self.scanner_lbl.config(text="✔ Selected", foreground="#0a7d2c")
                 return
 
     def _tab_edit(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="এডিট")
-        ttk.Label(f, text="ক্রপ", font=("", 10, "bold")).pack(anchor="w")
-        ttk.Label(f, text="ছবির ওপর মাউস টেনে এরিয়া বাছুন", foreground="#666").pack(anchor="w")
+        nb.add(f, text="Edit")
+        ttk.Label(f, text="Crop", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Drag the mouse over the image to select an area", foreground="#666").pack(anchor="w")
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Button(r, text="✂ ক্রপ করুন", command=self.apply_crop).pack(side="left")
-        ttk.Button(r, text="বাছাই বাতিল", command=self.clear_crop).pack(side="left", padx=4)
+        ttk.Button(r, text="✂ Crop", command=self.apply_crop).pack(side="left")
+        ttk.Button(r, text="Clear Selection", command=self.clear_crop).pack(side="left", padx=4)
 
-        ttk.Label(f, text="ঘোরানো / ফ্লিপ", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
+        ttk.Label(f, text="Rotate / Flip", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
         ttk.Button(r, text="⟲ 90°", width=7, command=lambda: self.apply(lambda im: im.rotate(90, expand=True))).pack(side="left")
@@ -276,96 +276,96 @@ class App(tk.Tk):
         ttk.Button(r, text="↔", width=4, command=lambda: self.apply(ImageOps.mirror)).pack(side="left")
         ttk.Button(r, text="↕", width=4, command=lambda: self.apply(ImageOps.flip)).pack(side="left", padx=2)
 
-        ttk.Label(f, text="উজ্জ্বলতা / কনট্রাস্ট / রঙ", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
+        ttk.Label(f, text="Brightness / Contrast / Color", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
         self.br = tk.DoubleVar(value=1.0)
         self.ct = tk.DoubleVar(value=1.0)
         self.sa = tk.DoubleVar(value=1.0)
         self.sh = tk.DoubleVar(value=1.0)
-        for lbl, var in [("উজ্জ্বলতা", self.br), ("কনট্রাস্ট", self.ct), ("রঙ", self.sa), ("শার্পনেস", self.sh)]:
+        for lbl, var in [("Brightness", self.br), ("Contrast", self.ct), ("Color", self.sa), ("Sharpness", self.sh)]:
             row = ttk.Frame(f)
             row.pack(fill="x")
             ttk.Label(row, text=lbl, width=10).pack(side="left")
             ttk.Scale(row, from_=0.2, to=2.0, variable=var, command=lambda e: self.preview_adjust()).pack(side="left", fill="x", expand=True)
         r = ttk.Frame(f)
         r.pack(fill="x", pady=4)
-        ttk.Button(r, text="প্রয়োগ", command=self.commit_adjust).pack(side="left")
-        ttk.Button(r, text="স্লাইডার রিসেট", command=self.reset_sliders).pack(side="left", padx=4)
+        ttk.Button(r, text="Apply", command=self.commit_adjust).pack(side="left")
+        ttk.Button(r, text="Reset Sliders", command=self.reset_sliders).pack(side="left", padx=4)
 
-        ttk.Label(f, text="ফিল্টার", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
+        ttk.Label(f, text="Filters", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Button(r, text="ধূসর", command=lambda: self.apply(lambda im: ImageOps.grayscale(im).convert("RGB"))).pack(side="left")
-        ttk.Button(r, text="উল্টো রঙ", command=lambda: self.apply(lambda im: ImageOps.invert(im.convert("RGB")))).pack(side="left", padx=2)
+        ttk.Button(r, text="Grayscale", command=lambda: self.apply(lambda im: ImageOps.grayscale(im).convert("RGB"))).pack(side="left")
+        ttk.Button(r, text="Invert", command=lambda: self.apply(lambda im: ImageOps.invert(im.convert("RGB")))).pack(side="left", padx=2)
 
     def _tab_ai(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="🤖 AI টুল")
+        nb.add(f, text="🤖 AI Tools")
         def b(text, cmd, tip):
             ttk.Button(f, text=text, command=cmd).pack(fill="x", pady=(8, 0))
             ttk.Label(f, text=tip, foreground="#666", wraplength=250).pack(anchor="w")
-        b("📐 অটো ডকুমেন্ট ক্রপ", lambda: self.ai(T.auto_document, "ডকুমেন্টের কোণা পাওয়া যায়নি। ব্যাকগ্রাউন্ডের সাথে কাগজের রঙের পার্থক্য থাকলে ভালো কাজ করে।"),
-          "ছবিতে কাগজ খুঁজে চার কোণা সোজা করে কেটে নেয়")
-        b("📏 অটো সোজা (Deskew)", self.ai_deskew, "বাঁকা স্ক্যান লেখা দেখে সোজা করে")
-        b("🧹 স্ক্যান ক্লিন (ছায়া দূর)", lambda: self.ai(T.scan_clean), "কাগজ সাদা ও লেখা পরিষ্কার করে")
-        b("⚫ সাদা-কালো ডকুমেন্ট", lambda: self.ai(lambda im: T.scan_clean(im, bw=True)), "ছোট ফাইল সাইজের জন্য সেরা")
-        b("✨ অটো এনহান্স", lambda: self.ai(T.auto_enhance), "রঙিন ছবির কনট্রাস্ট ও ধার বাড়ায়")
-        b("🔇 নয়েজ কমান", lambda: self.ai(T.denoise), "দানা/নয়েজ কমায় (একটু সময় লাগে)")
-        b("🔍 ২x বড় ও শার্প", lambda: self.ai(T.upscale2x), "রেজোলিউশন দ্বিগুণ করে")
-        b("🖼 ব্যাকগ্রাউন্ড রিমুভ (AI)", lambda: self.ai(T.remove_background), "নিউরাল মডেল দিয়ে, ইন্টারনেট ছাড়াই। models/u2net.onnx লাগবে")
+        b("📐 Auto Document Crop", lambda: self.ai(T.auto_document, "Document corners not found. Works best when the paper contrasts with the background."),
+          "Finds the paper in the photo and straightens its four corners")
+        b("📏 Auto Straighten (Deskew)", self.ai_deskew, "Straightens a crooked scan using the text lines")
+        b("🧹 Clean Scan (remove shadows)", lambda: self.ai(T.scan_clean), "Whitens the paper and sharpens the text")
+        b("⚫ Black & White Document", lambda: self.ai(lambda im: T.scan_clean(im, bw=True)), "Best for small file sizes")
+        b("✨ Auto Enhance", lambda: self.ai(T.auto_enhance), "Improves contrast and sharpness of color images")
+        b("🔇 Reduce Noise", lambda: self.ai(T.denoise), "Reduces grain/noise (takes a moment)")
+        b("🔍 2x Upscale & Sharpen", lambda: self.ai(T.upscale2x), "Doubles the resolution")
+        b("🖼 Remove Background (AI)", lambda: self.ai(T.remove_background), "Neural model, works offline. Needs models/u2net.onnx")
         ttk.Separator(f).pack(fill="x", pady=10)
-        ttk.Button(f, text="🪄 ম্যাজিক ইরেজার চালু/বন্ধ", command=self.toggle_erase).pack(fill="x")
-        ttk.Label(f, text="চালু করে মুছতে চাওয়া জায়গার ওপর মাউস ঘষুন, তারপর নিচের বোতাম চাপুন",
+        ttk.Button(f, text="🪄 Magic Eraser On/Off", command=self.toggle_erase).pack(fill="x")
+        ttk.Label(f, text="Turn on, paint over what you want removed, then press the button below",
                   foreground="#666", wraplength=250).pack(anchor="w")
         row = ttk.Frame(f)
         row.pack(fill="x", pady=2)
-        ttk.Label(row, text="ব্রাশ").pack(side="left")
+        ttk.Label(row, text="Brush").pack(side="left")
         ttk.Scale(row, from_=5, to=100, variable=self.brush).pack(side="left", fill="x", expand=True)
-        ttk.Button(f, text="মুছে ফেলুন (Inpaint)", command=self.do_erase).pack(fill="x")
+        ttk.Button(f, text="Erase (Inpaint)", command=self.do_erase).pack(fill="x")
 
     def _tab_resize(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="রিসাইজ / সেভ")
-        ttk.Label(f, text="পিক্সেল অনুযায়ী", font=("", 10, "bold")).pack(anchor="w")
+        nb.add(f, text="Resize / Save")
+        ttk.Label(f, text="By pixels", font=("", 10, "bold")).pack(anchor="w")
         self.rw = tk.StringVar()
         self.rh = tk.StringVar()
         self.keep = tk.BooleanVar(value=True)
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Label(r, text="প্রস্থ").pack(side="left")
+        ttk.Label(r, text="Width").pack(side="left")
         ttk.Entry(r, textvariable=self.rw, width=7).pack(side="left", padx=2)
-        ttk.Label(r, text="উচ্চতা").pack(side="left")
+        ttk.Label(r, text="Height").pack(side="left")
         ttk.Entry(r, textvariable=self.rh, width=7).pack(side="left", padx=2)
-        ttk.Checkbutton(f, text="অনুপাত ঠিক রাখুন", variable=self.keep).pack(anchor="w")
+        ttk.Checkbutton(f, text="Keep aspect ratio", variable=self.keep).pack(anchor="w")
         self.rw.trace_add("write", lambda *a: self._link("w"))
         self.rh.trace_add("write", lambda *a: self._link("h"))
         self._linking = False
-        ttk.Button(f, text="পিক্সেল রিসাইজ প্রয়োগ", command=self.resize_px).pack(fill="x", pady=2)
+        ttk.Button(f, text="Apply Pixel Resize", command=self.resize_px).pack(fill="x", pady=2)
 
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Label(r, text="শতাংশ %").pack(side="left")
+        ttk.Label(r, text="Percent %").pack(side="left")
         self.pct = tk.StringVar(value="50")
         ttk.Entry(r, textvariable=self.pct, width=5).pack(side="left", padx=2)
-        ttk.Button(r, text="প্রয়োগ", command=self.resize_pct).pack(side="left")
+        ttk.Button(r, text="Apply", command=self.resize_pct).pack(side="left")
 
         ttk.Separator(f).pack(fill="x", pady=8)
-        ttk.Label(f, text="ফাইল সাইজ অনুযায়ী (JPG)", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(f, text="By file size (JPG)", font=("", 10, "bold")).pack(anchor="w")
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Label(r, text="সর্বোচ্চ").pack(side="left")
+        ttk.Label(r, text="Max").pack(side="left")
         self.tsize = tk.StringVar(value="500")
         ttk.Entry(r, textvariable=self.tsize, width=8).pack(side="left", padx=2)
         self.tunit = tk.StringVar(value="KB")
         ttk.Combobox(r, textvariable=self.tunit, values=["KB", "MB"], width=4, state="readonly").pack(side="left")
-        ttk.Button(f, text="📉 এই সাইজে JPG সেভ", command=self.save_jpg_size).pack(fill="x", pady=2)
-        ttk.Label(f, text="প্রথমে কোয়ালিটি কমায়, দরকার হলে রেজোলিউশনও কমায়",
+        ttk.Button(f, text="📉 Save JPG at this size", command=self.save_jpg_size).pack(fill="x", pady=2)
+        ttk.Label(f, text="Lowers quality first, then resolution if needed",
                   foreground="#666", wraplength=250).pack(anchor="w")
 
         ttk.Separator(f).pack(fill="x", pady=8)
-        ttk.Label(f, text="সেভ সেটিং", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Save Settings", font=("", 10, "bold")).pack(anchor="w")
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Label(r, text="JPG কোয়ালিটি").pack(side="left")
+        ttk.Label(r, text="JPG quality").pack(side="left")
         self.quality = tk.IntVar(value=92)
         ttk.Scale(r, from_=30, to=100, variable=self.quality).pack(side="left", fill="x", expand=True)
         self.qlabel = ttk.Label(r, text="92", width=3)
@@ -373,12 +373,12 @@ class App(tk.Tk):
         self.quality.trace_add("write", lambda *a: self.qlabel.config(text=str(self.quality.get())))
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Label(r, text="PDF পেজ সাইজ").pack(side="left")
-        self.pdfsize = tk.StringVar(value="ছবির সমান")
-        ttk.Combobox(r, textvariable=self.pdfsize, values=["ছবির সমান", "A4"], width=10, state="readonly").pack(side="left", padx=2)
+        ttk.Label(r, text="PDF page size").pack(side="left")
+        self.pdfsize = tk.StringVar(value="Same as image")
+        ttk.Combobox(r, textvariable=self.pdfsize, values=["Same as image", "A4"], width=10, state="readonly").pack(side="left", padx=2)
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
-        ttk.Label(r, text="PDF সর্বোচ্চ সাইজ (ঐচ্ছিক)").pack(side="left")
+        ttk.Label(r, text="PDF max size (optional)").pack(side="left")
         self.pdfmax = tk.StringVar(value="")
         ttk.Entry(r, textvariable=self.pdfmax, width=6).pack(side="left", padx=2)
         ttk.Label(r, text="MB").pack(side="left")
@@ -388,7 +388,7 @@ class App(tk.Tk):
         self.bind("<Control-s>", lambda e: self.save_jpg())
         self.bind("<Escape>", lambda e: self.clear_crop())
 
-    # ------------------------------------------------------------ পেজ ব্যবস্থাপনা
+    # ------------------------------------------------------------ page management
     @property
     def cur(self):
         return self.pages[self.idx]["cur"] if self.idx >= 0 else None
@@ -404,7 +404,7 @@ class App(tk.Tk):
     def refresh_list(self):
         self.listbox.delete(0, "end")
         for i, p in enumerate(self.pages):
-            self.listbox.insert("end", f"পেজ {i + 1}  ({p['cur'].width}×{p['cur'].height})")
+            self.listbox.insert("end", f"Page {i + 1}  ({p['cur'].width}×{p['cur'].height})")
         if self.idx >= 0:
             self.listbox.selection_set(self.idx)
 
@@ -432,30 +432,30 @@ class App(tk.Tk):
         self.idx = j
         self.refresh_list()
 
-    # ------------------------------------------------------------ স্ক্যান / ওপেন
+    # ------------------------------------------------------------ scan / open
     def do_scan(self):
         if not self.session.device_id:
             self.refresh_scanners()
             if not self.session.device_id:
-                messagebox.showinfo("স্ক্যানার", "ডান পাশের 'স্ক্যান' ট্যাব থেকে আগে একটি স্ক্যানার বেছে নিন।\n"
-                                    "(স্ক্যানার চালু ও যুক্ত আছে কিনা দেখে 'রিফ্রেশ' চাপুন)")
+                messagebox.showinfo("Scanner", "First choose a scanner in the 'Scan' tab on the right.\n"
+                                    "(Make sure it is on and connected, then press Refresh)")
                 return
         prof = self._current_profile()
         self.config(cursor="watch")
-        self.status.config(text="স্ক্যান হচ্ছে... অপেক্ষা করুন")
+        self.status.config(text="Scanning... please wait")
         self.update()
         try:
             imgs = self.session.scan(prof)
         except ImportError:
             self.config(cursor="")
-            messagebox.showerror("ত্রুটি", "pywin32 ইনস্টল নেই। শুধু Windows এ স্ক্যান কাজ করবে।\npip install pywin32")
+            messagebox.showerror("Error", "pywin32 is not installed. Scanning only works on Windows.\npip install pywin32")
             return
         except Exception as e:
             self.config(cursor="")
-            self.session.disconnect()   # পরের চেষ্টায় নতুন করে সংযোগ
+            self.session.disconnect()   # reconnect on the next attempt
             messagebox.showerror(
-                "স্ক্যান ব্যর্থ",
-                f"স্ক্যান করা যায়নি।\n\n• স্ক্যানার চালু ও যুক্ত আছে কিনা দেখুন\n• ফিডারে কাগজ আছে কিনা দেখুন (ফিডার মোডে)\n• কাগজের সাইজ/DPI কমিয়ে চেষ্টা করুন\n\nবিস্তারিত: {e}")
+                "Scan failed",
+                f"Could not scan.\n\n• Check that the scanner is on and connected\n• Check that paper is in the feeder (feeder mode)\n• Try a smaller paper size or lower DPI\n\nDetails: {e}")
             self.redraw()
             return
         self.config(cursor="")
@@ -478,19 +478,19 @@ class App(tk.Tk):
         if prof.get("deskew"):
             ang, img = T.deskew(img)
         if prof.get("clean"):
-            img = T.scan_clean(img, bw=(prof.get("color") == "সাদা-কালো"))
+            img = T.scan_clean(img, bw=(prof.get("color") == "Black & White"))
         return img
 
     def do_open(self):
         paths = filedialog.askopenfilenames(
-            title="ছবি বাছুন", filetypes=[("ছবি", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp"), ("সব", "*.*")])
+            title="Choose images", filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp"), ("All", "*.*")])
         for p in paths:
             try:
                 self.add_page(Image.open(p))
             except Exception as e:
-                messagebox.showerror("ত্রুটি", f"{os.path.basename(p)} খোলা যায়নি: {e}")
+                messagebox.showerror("Error", f"Could not open {os.path.basename(p)}: {e}")
 
-    # ------------------------------------------------------------ ইতিহাস
+    # ------------------------------------------------------------ history
     def push(self):
         self.history.append(self.cur.copy())
         if len(self.history) > 15:
@@ -511,7 +511,7 @@ class App(tk.Tk):
     def reset(self):
         if self.idx < 0:
             return
-        if messagebox.askyesno("রিসেট", "এই পেজের সব পরিবর্তন বাতিল করে মূল ছবিতে ফিরবেন?"):
+        if messagebox.askyesno("Reset", "Discard all changes on this page and go back to the original image?"):
             self.push()
             self.pages[self.idx]["cur"] = self.pages[self.idx]["orig"].copy()
             self.after_change(fit=True)
@@ -527,7 +527,7 @@ class App(tk.Tk):
             self.rh.set(str(h)) if not self._linking else None
         self.redraw()
 
-    # ------------------------------------------------------------ ক্যানভাস
+    # ------------------------------------------------------------ canvas
     def redraw(self, preview=None):
         c = self.canvas
         c.delete("all")
@@ -540,7 +540,7 @@ class App(tk.Tk):
         self.off = ((cw - nw) // 2, (ch - nh) // 2)
         self.tkimg = ImageTk.PhotoImage(img.resize((nw, nh), Image.BILINEAR))
         c.create_image(*self.off, anchor="nw", image=self.tkimg)
-        self.status.config(text=f"{self.cur.width}×{self.cur.height} px   |   জুম {int(self.zoom * 100)}%   |   মোড: {'ইরেজার' if self.mode == 'erase' else 'ক্রপ'}")
+        self.status.config(text=f"{self.cur.width}×{self.cur.height} px   |   Zoom {int(self.zoom * 100)}%   |   Mode: {'Eraser' if self.mode == 'erase' else 'Crop'}")
         if self.crop_box and self.mode == "crop":
             x0, y0, x1, y1 = self.crop_box
             c.create_rectangle(x0, y0, x1, y1, outline="#00e5ff", width=2, dash=(4, 3))
@@ -609,7 +609,7 @@ class App(tk.Tk):
             if "b" in n: y1 = y
             self.crop_box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
             self.drag = ("resize", n)
-            # হ্যান্ডেল উল্টে গেলে নাম ঠিক করা
+            # fix the handle name if it flipped
             ax0, ay0, ax1, ay1 = self.crop_box
             self.drag = ("resize", n)
         self.redraw()
@@ -629,12 +629,12 @@ class App(tk.Tk):
         rr = self.brush.get() / 2
         self.canvas.create_oval(e.x - rr, e.y - rr, e.x + rr, e.y + rr, fill="#ff2d55", outline="", stipple="gray50")
 
-    # ------------------------------------------------------------ ক্রপ
+    # ------------------------------------------------------------ crop
     def apply_crop(self):
         if self.idx < 0:
             return
         if not self.crop_box:
-            messagebox.showinfo("ক্রপ", "আগে ছবির ওপর মাউস টেনে এরিয়া বাছুন।")
+            messagebox.showinfo("Crop", "First drag the mouse over the image to select an area.")
             return
         x0, y0, x1, y1 = self.crop_box
         a = self._to_img(x0, y0)
@@ -649,7 +649,7 @@ class App(tk.Tk):
         self.crop_box = None
         self.redraw()
 
-    # ------------------------------------------------------------ অ্যাডজাস্ট
+    # ------------------------------------------------------------ adjust
     def _adjusted(self, im):
         im = ImageEnhance.Brightness(im).enhance(self.br.get())
         im = ImageEnhance.Contrast(im).enhance(self.ct.get())
@@ -660,7 +660,7 @@ class App(tk.Tk):
     def preview_adjust(self):
         if self.idx < 0:
             return
-        # দ্রুত প্রিভিউয়ের জন্য ছোট কপিতে
+        # use a small copy for a fast preview
         small = self.cur.copy()
         small.thumbnail((1200, 1200))
         self._preview_small = self._adjusted(small)
@@ -688,11 +688,11 @@ class App(tk.Tk):
     # ------------------------------------------------------------ AI
     def ai(self, fn, fail_msg=None):
         if self.idx < 0:
-            messagebox.showinfo("AI", "আগে একটি ছবি খুলুন বা স্ক্যান করুন।")
+            messagebox.showinfo("AI", "Open or scan an image first.")
             return
         src = self.cur.copy()
         self.config(cursor="watch")
-        self.status.config(text="প্রসেসিং চলছে... অপেক্ষা করুন")
+        self.status.config(text="Processing... please wait")
         result = {}
 
         def work():
@@ -707,10 +707,10 @@ class App(tk.Tk):
                 return
             self.config(cursor="")
             if "err" in result:
-                messagebox.showerror("AI ত্রুটি", result["err"])
+                messagebox.showerror("AI error", result["err"])
                 self.redraw()
             elif result.get("img") is None:
-                messagebox.showinfo("ফলাফল নেই", fail_msg or "কোনো ফলাফল পাওয়া যায়নি।")
+                messagebox.showinfo("No result", fail_msg or "No result was produced.")
                 self.redraw()
             else:
                 self.push()
@@ -725,7 +725,7 @@ class App(tk.Tk):
         def f(im):
             ang, out = T.deskew(im)
             return out if ang else None
-        self.ai(f, "ছবি আগে থেকেই সোজা, কিছু বদলানোর দরকার নেই।")
+        self.ai(f, "The image is already straight; nothing to change.")
 
     def toggle_erase(self):
         self.mode = "erase" if self.mode == "crop" else "crop"
@@ -736,12 +736,12 @@ class App(tk.Tk):
 
     def do_erase(self):
         if self.idx < 0 or self.erase_mask is None:
-            messagebox.showinfo("ইরেজার", "ইরেজার চালু করে আগে মুছতে চাওয়া জায়গায় ঘষুন।")
+            messagebox.showinfo("Eraser", "Turn the eraser on and paint over the area to remove first.")
             return
         mask = self.erase_mask
         self.ai(lambda im: T.inpaint(im, mask))
 
-    # ------------------------------------------------------------ রিসাইজ
+    # ------------------------------------------------------------ resize
     def _link(self, which):
         if self._linking or self.idx < 0 or not self.keep.get():
             return
@@ -762,7 +762,7 @@ class App(tk.Tk):
             w, h = int(self.rw.get()), int(self.rh.get())
             assert 1 <= w <= 30000 and 1 <= h <= 30000
         except Exception:
-            messagebox.showerror("ত্রুটি", "সঠিক প্রস্থ ও উচ্চতা দিন (পূর্ণসংখ্যা)।")
+            messagebox.showerror("Error", "Enter a valid width and height (whole numbers).")
             return
         self.apply(lambda im: im.resize((w, h), Image.LANCZOS))
 
@@ -773,14 +773,14 @@ class App(tk.Tk):
             p = float(self.pct.get())
             assert 1 <= p <= 500
         except Exception:
-            messagebox.showerror("ত্রুটি", "১ থেকে ৫০০ এর মধ্যে শতাংশ দিন।")
+            messagebox.showerror("Error", "Enter a percentage between 1 and 500.")
             return
         self.apply(lambda im: im.resize((max(1, int(im.width * p / 100)), max(1, int(im.height * p / 100))), Image.LANCZOS))
 
-    # ------------------------------------------------------------ সেভ
+    # ------------------------------------------------------------ save
     def _need_image(self):
         if self.idx < 0:
-            messagebox.showinfo("সেভ", "সেভ করার মতো কোনো ছবি নেই।")
+            messagebox.showinfo("Save", "There is no image to save.")
             return False
         return True
 
@@ -793,7 +793,7 @@ class App(tk.Tk):
         data = T.jpeg_bytes(self.cur, self.quality.get(), dpi=300)
         with open(path, "wb") as f:
             f.write(data)
-        messagebox.showinfo("সেভ হয়েছে", f"{path}\nসাইজ: {self._fmt(len(data))}")
+        messagebox.showinfo("Saved", f"{path}\nSize: {self._fmt(len(data))}")
 
     def save_jpg_size(self):
         if not self._need_image():
@@ -802,7 +802,7 @@ class App(tk.Tk):
             tgt = float(self.tsize.get())
             assert tgt > 0
         except Exception:
-            messagebox.showerror("ত্রুটি", "সঠিক সাইজ সংখ্যা দিন।")
+            messagebox.showerror("Error", "Enter a valid size.")
             return
         tgt_bytes = int(tgt * (1024 * 1024 if self.tunit.get() == "MB" else 1024))
         path = filedialog.asksaveasfilename(defaultextension=".jpg", filetypes=[("JPEG", "*.jpg")], initialfile="scan_small.jpg")
@@ -816,14 +816,14 @@ class App(tk.Tk):
             f.write(data)
         note = ""
         if size != self.cur.size:
-            note = f"\n(সাইজ ছোট করতে রেজোলিউশন কমে {size[0]}×{size[1]} হয়েছে)"
+            note = f"\n(Resolution was reduced to {size[0]}×{size[1]} to fit the size)"
         if len(data) > tgt_bytes:
-            note += "\n⚠ এত কম সাইজে পৌঁছানো সম্ভব হয়নি।"
-        messagebox.showinfo("সেভ হয়েছে", f"{path}\nসাইজ: {self._fmt(len(data))}{note}")
+            note += "\n⚠ Could not reach such a small size."
+        messagebox.showinfo("Saved", f"{path}\nSize: {self._fmt(len(data))}{note}")
 
     def save_pdf(self):
         if not self.pages:
-            messagebox.showinfo("সেভ", "কোনো পেজ নেই।")
+            messagebox.showinfo("Save", "There are no pages.")
             return
         path = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")], initialfile="scan.pdf")
         if not path:
@@ -849,15 +849,15 @@ class App(tk.Tk):
             imgs[0].save(path, "PDF", save_all=True, append_images=imgs[1:], resolution=200.0, quality=q)
         except Exception as e:
             self.config(cursor="")
-            messagebox.showerror("ত্রুটি", str(e))
+            messagebox.showerror("Error", str(e))
             return
         self.config(cursor="")
         sz = os.path.getsize(path)
-        messagebox.showinfo("সেভ হয়েছে", f"{path}\n{len(imgs)} পেজ, সাইজ: {self._fmt(sz)}")
+        messagebox.showinfo("Saved", f"{path}\n{len(imgs)} page(s), size: {self._fmt(sz)}")
 
     @staticmethod
     def _fit_a4(im):
-        W, H = 1654, 2339  # 200 DPI এ A4
+        W, H = 1654, 2339  # A4 at 200 DPI
         if im.width > im.height:
             W, H = H, W
         im = im.copy()
