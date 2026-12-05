@@ -21,29 +21,139 @@ def bgr_to_pil(arr):
 
 
 # ---------------------------------------------------------------- স্ক্যানার
-def scan_wia():
-    """Windows WIA দিয়ে স্ক্যান। যেকোনো WIA-সাপোর্টেড স্ক্যানারে কাজ করে।
-    স্ক্যানারের নিজস্ব ডায়ালগ খোলে (DPI, রঙ, এরিয়া সেখানেই ঠিক করা যায়)।
-    ক্যানসেল করলে None ফেরত দেয়।"""
-    import win32com.client  # pywin32
+PNG_FMT = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
+PAPER_INCH = {            # (প্রস্থ, উচ্চতা) ইঞ্চিতে; None = পুরো স্ক্যানার বেড
+    "পুরো বেড (ডিফল্ট)": None,
+    "A4": (8.27, 11.69), "A5": (5.83, 8.27), "B5": (6.93, 9.84),
+    "Letter": (8.5, 11.0), "Legal": (8.5, 14.0),
+    "ছবি 4x6": (4.0, 6.0), "ছবি 3x5": (3.0, 5.0),
+}
+COLOR_MODES = {"রঙিন": 1, "ধূসর (Gray)": 2, "সাদা-কালো": 4}
+SOURCES = {"ফ্ল্যাটবেড (গ্লাস)": 2, "ফিডার (ADF)": 1, "ফিডার ডুপ্লেক্স (দুই পাশ)": 5}
 
-    dlg = win32com.client.Dispatch("WIA.CommonDialog")
-    png_format = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
-    # DeviceType=1(Scanner), Intent=1(Color), Bias=131072(MaximizeQuality)
-    f = dlg.ShowAcquireImage(1, 1, 131072, png_format, True, True, False)
-    if f is None:
-        return None
-    path = os.path.join(tempfile.gettempdir(), "scanstudio_tmp.png")
-    if os.path.exists(path):
-        os.remove(path)
-    f.SaveFile(path)
-    img = Image.open(path)
-    img.load()
+
+def _prop(obj, name):
+    for p in obj.Properties:
+        if p.Name == name:
+            return p
+    return None
+
+
+def _setp(obj, name, value):
+    p = _prop(obj, name)
+    if p is None:
+        return False
     try:
-        os.remove(path)
-    except OSError:
-        pass
-    return img
+        p.Value = int(value)
+        return True
+    except Exception:
+        return False
+
+
+class ScannerSession:
+    """একবার স্ক্যানার বাছলে সেশন জুড়ে সেটিই থাকে (সফটওয়্যার বন্ধ না করা পর্যন্ত)।"""
+
+    def __init__(self):
+        self.device_id = None
+        self.name = None
+        self._dev = None
+
+    @staticmethod
+    def list_scanners():
+        import win32com.client
+        dm = win32com.client.Dispatch("WIA.DeviceManager")
+        out = []
+        for info in dm.DeviceInfos:
+            if info.Type == 1:  # Scanner
+                out.append((info.DeviceID, info.Properties("Name").Value))
+        return out
+
+    def select(self, device_id, name):
+        if device_id != self.device_id:
+            self._dev = None
+        self.device_id, self.name = device_id, name
+
+    def _device(self):
+        import win32com.client
+        if self._dev is None:
+            dm = win32com.client.Dispatch("WIA.DeviceManager")
+            for info in dm.DeviceInfos:
+                if info.DeviceID == self.device_id:
+                    self._dev = info.Connect()
+                    break
+            else:
+                raise RuntimeError("নির্বাচিত স্ক্যানার পাওয়া যায়নি। চালু/যুক্ত আছে কিনা দেখে 'রিফ্রেশ' চাপুন।")
+        return self._dev
+
+    def disconnect(self):
+        self._dev = None
+
+    def scan(self, profile):
+        """profile অনুযায়ী স্ক্যান করে PIL ছবির তালিকা ফেরত দেয়।
+        ক্যানসেল/কিছু না পেলে ফাঁকা তালিকা।"""
+        import win32com.client
+        dev = self._device()
+        item = dev.Items(1)
+        use_dialog = profile.get("use_dialog", False)
+        path = os.path.join(tempfile.gettempdir(), "scanstudio_tmp.png")
+        images = []
+
+        if use_dialog:
+            dlg = win32com.client.Dispatch("WIA.CommonDialog")
+            f = dlg.ShowTransfer(item, PNG_FMT, False)   # নির্বাচিত স্ক্যানারেরই ডায়ালগ
+            if f is not None:
+                images.append(self._load(f, path))
+            return images
+
+        dpi = int(profile.get("dpi", 200))
+        src = SOURCES.get(profile.get("source"), 2)
+        _setp(dev, "Document Handling Select", src)
+        _setp(item, "Current Intent", 0)
+        _setp(item, "Horizontal Resolution", dpi)
+        _setp(item, "Vertical Resolution", dpi)
+        mode = COLOR_MODES.get(profile.get("color"), 1)
+        _setp(item, "Data Type", {1: 3, 2: 2, 4: 0}[mode])  # 3=color 2=gray 0=B/W
+        _setp(item, "Horizontal Start Position", 0)
+        _setp(item, "Vertical Start Position", 0)
+        paper = PAPER_INCH.get(profile.get("paper"))
+        if paper:
+            w_in, h_in = paper
+            for bed_name, ext_name, size in (("Horizontal Bed Size", "Horizontal Extent", w_in),
+                                             ("Vertical Bed Size", "Vertical Extent", h_in)):
+                px = int(size * dpi)
+                bp = _prop(item, bed_name) or _prop(dev, bed_name)
+                if bp is not None:
+                    try:
+                        px = min(px, int(bp.Value / 1000.0 * dpi))
+                    except Exception:
+                        pass
+                _setp(item, ext_name, px)
+
+        feeder = src in (1, 5)
+        while True:
+            try:
+                f = item.Transfer(PNG_FMT)
+            except Exception:
+                if images:           # ফিডারে কাগজ শেষ হলে এখানে আসে
+                    break
+                raise
+            images.append(self._load(f, path))
+            if not feeder:
+                break
+        return images
+
+    @staticmethod
+    def _load(f, path):
+        if os.path.exists(path):
+            os.remove(path)
+        f.SaveFile(path)
+        img = Image.open(path)
+        img.load()
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return img
 
 
 # ---------------------------------------------------------------- সাইজ / সেভ

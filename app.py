@@ -1,5 +1,6 @@
 """ScanStudio - অফলাইন স্ক্যান, এডিট, ক্রপ, রিসাইজ ও PDF/JPG সেভ।"""
 import io
+import json
 import os
 import threading
 import tkinter as tk
@@ -32,8 +33,12 @@ class App(tk.Tk):
         self.off = (0, 0)
         self.tkimg = None
 
+        self.session = T.ScannerSession()   # একবার বাছা স্ক্যানার সেশন জুড়ে থাকে
+        self.scanners = []                  # [(device_id, name)]
+        self.profiles = self._load_profiles()
         self._build_ui()
         self._bind_keys()
+        self.after(300, self.refresh_scanners)
 
     # ------------------------------------------------------------ UI
     def _build_ui(self):
@@ -81,9 +86,177 @@ class App(tk.Tk):
         body.add(right, weight=0)
         nb = ttk.Notebook(right)
         nb.pack(fill="both", expand=True, padx=4, pady=4)
+        self._tab_scan(nb)
         self._tab_edit(nb)
         self._tab_ai(nb)
         self._tab_resize(nb)
+
+    # ------------------------------------------------------------ স্ক্যান ট্যাব ও প্রোফাইল
+    PROFILE_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ScanStudio", "profiles.json")
+    DEFAULT_PROFILES = {
+        "ডকুমেন্ট A4 - সাদা-কালো 200dpi": {"color": "সাদা-কালো", "dpi": 200, "paper": "A4", "source": "ফ্ল্যাটবেড (গ্লাস)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": True},
+        "ডকুমেন্ট A4 - রঙিন 200dpi": {"color": "রঙিন", "dpi": 200, "paper": "A4", "source": "ফ্ল্যাটবেড (গ্লাস)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": False},
+        "ছবি 4x6 - 300dpi": {"color": "রঙিন", "dpi": 300, "paper": "ছবি 4x6", "source": "ফ্ল্যাটবেড (গ্লাস)", "use_dialog": False, "auto_crop": False, "deskew": False, "clean": False},
+    }
+
+    def _load_profiles(self):
+        try:
+            with open(self.PROFILE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data:
+                return data
+        except Exception:
+            pass
+        return json.loads(json.dumps(self.DEFAULT_PROFILES))
+
+    def _save_profiles(self):
+        try:
+            os.makedirs(os.path.dirname(self.PROFILE_FILE), exist_ok=True)
+            with open(self.PROFILE_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.profiles, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            messagebox.showerror("ত্রুটি", f"প্রোফাইল সেভ হয়নি: {e}")
+
+    def _tab_scan(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="📷 স্ক্যান")
+
+        ttk.Label(f, text="স্ক্যানার (একবার বাছলেই হবে)", font=("", 10, "bold")).pack(anchor="w")
+        self.scanner_var = tk.StringVar()
+        self.scanner_cb = ttk.Combobox(f, textvariable=self.scanner_var, state="readonly")
+        self.scanner_cb.pack(fill="x", pady=2)
+        self.scanner_cb.bind("<<ComboboxSelected>>", self._on_scanner)
+        r = ttk.Frame(f)
+        r.pack(fill="x")
+        ttk.Button(r, text="🔄 রিফ্রেশ", command=self.refresh_scanners).pack(side="left")
+        self.scanner_lbl = ttk.Label(r, text="", foreground="#0a7d2c")
+        self.scanner_lbl.pack(side="left", padx=6)
+
+        ttk.Separator(f).pack(fill="x", pady=8)
+        ttk.Label(f, text="স্ক্যান প্রোফাইল", font=("", 10, "bold")).pack(anchor="w")
+        self.profile_var = tk.StringVar()
+        self.profile_cb = ttk.Combobox(f, textvariable=self.profile_var, state="readonly")
+        self.profile_cb.pack(fill="x", pady=2)
+        self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile)
+
+        self.p_color = tk.StringVar(value="রঙিন")
+        self.p_dpi = tk.StringVar(value="200")
+        self.p_paper = tk.StringVar(value="A4")
+        self.p_source = tk.StringVar(value="ফ্ল্যাটবেড (গ্লাস)")
+        self.p_dialog = tk.BooleanVar(value=False)
+        self.p_crop = tk.BooleanVar(value=False)
+        self.p_deskew = tk.BooleanVar(value=False)
+        self.p_clean = tk.BooleanVar(value=False)
+
+        def row(label, widget):
+            r = ttk.Frame(f)
+            r.pack(fill="x", pady=1)
+            ttk.Label(r, text=label, width=9).pack(side="left")
+            widget(r).pack(side="left", fill="x", expand=True)
+        row("রঙ", lambda p: ttk.Combobox(p, textvariable=self.p_color, values=list(T.COLOR_MODES), state="readonly"))
+        row("DPI", lambda p: ttk.Combobox(p, textvariable=self.p_dpi, values=["100", "150", "200", "300", "400", "600", "1200"]))
+        row("কাগজ", lambda p: ttk.Combobox(p, textvariable=self.p_paper, values=list(T.PAPER_INCH), state="readonly"))
+        row("সোর্স", lambda p: ttk.Combobox(p, textvariable=self.p_source, values=list(T.SOURCES), state="readonly"))
+        ttk.Checkbutton(f, text="স্ক্যানারের নিজস্ব ডায়ালগ ব্যবহার (উপরের সেটিং বাদ)", variable=self.p_dialog).pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, text="স্ক্যানের পর স্বয়ংক্রিয়ভাবে:", foreground="#666").pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(f, text="অটো ডকুমেন্ট ক্রপ", variable=self.p_crop).pack(anchor="w")
+        ttk.Checkbutton(f, text="অটো সোজা (Deskew)", variable=self.p_deskew).pack(anchor="w")
+        ttk.Checkbutton(f, text="ছায়া দূর / ক্লিন", variable=self.p_clean).pack(anchor="w")
+
+        r = ttk.Frame(f)
+        r.pack(fill="x", pady=6)
+        ttk.Button(r, text="💾 প্রোফাইল সেভ", command=self.save_profile).pack(side="left")
+        ttk.Button(r, text="🗑 মুছুন", command=self.delete_profile).pack(side="left", padx=4)
+
+        big = ttk.Button(f, text="📷  স্ক্যান শুরু করুন", command=self.do_scan)
+        big.pack(fill="x", pady=(8, 0), ipady=6)
+        ttk.Label(f, text="একই সেটিংয়ে বারবার স্ক্যান করলে স্ক্যানার আর জিজ্ঞেস করবে না",
+                  foreground="#666", wraplength=250).pack(anchor="w", pady=2)
+        self._refresh_profile_list(select=next(iter(self.profiles)))
+
+    def _refresh_profile_list(self, select=None):
+        names = list(self.profiles)
+        self.profile_cb["values"] = names
+        if select and select in self.profiles:
+            self.profile_var.set(select)
+            self._apply_profile(self.profiles[select])
+
+    def _apply_profile(self, p):
+        self.p_color.set(p.get("color", "রঙিন"))
+        self.p_dpi.set(str(p.get("dpi", 200)))
+        self.p_paper.set(p.get("paper", "A4"))
+        self.p_source.set(p.get("source", "ফ্ল্যাটবেড (গ্লাস)"))
+        self.p_dialog.set(bool(p.get("use_dialog", False)))
+        self.p_crop.set(bool(p.get("auto_crop", False)))
+        self.p_deskew.set(bool(p.get("deskew", False)))
+        self.p_clean.set(bool(p.get("clean", False)))
+
+    def _current_profile(self):
+        try:
+            dpi = max(50, min(1200, int(self.p_dpi.get())))
+        except ValueError:
+            dpi = 200
+        return {"color": self.p_color.get(), "dpi": dpi, "paper": self.p_paper.get(),
+                "source": self.p_source.get(), "use_dialog": self.p_dialog.get(),
+                "auto_crop": self.p_crop.get(), "deskew": self.p_deskew.get(),
+                "clean": self.p_clean.get()}
+
+    def _on_profile(self, _=None):
+        p = self.profiles.get(self.profile_var.get())
+        if p:
+            self._apply_profile(p)
+
+    def save_profile(self):
+        from tkinter import simpledialog
+        name = simpledialog.askstring("প্রোফাইল সেভ", "প্রোফাইলের নাম দিন (একই নাম দিলে আপডেট হবে):",
+                                      initialvalue=self.profile_var.get(), parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        self.profiles[name] = self._current_profile()
+        self._save_profiles()
+        self._refresh_profile_list(select=name)
+
+    def delete_profile(self):
+        name = self.profile_var.get()
+        if name in self.profiles and messagebox.askyesno("মুছুন", f"'{name}' প্রোফাইল মুছবেন?"):
+            del self.profiles[name]
+            if not self.profiles:
+                self.profiles = json.loads(json.dumps(self.DEFAULT_PROFILES))
+            self._save_profiles()
+            self._refresh_profile_list(select=next(iter(self.profiles)))
+
+    # --- স্ক্যানার সিলেকশন (সেশনে একবার)
+    def refresh_scanners(self):
+        try:
+            self.scanners = T.ScannerSession.list_scanners()
+        except ImportError:
+            self.scanner_lbl.config(text="pywin32 নেই", foreground="#c00")
+            return
+        except Exception as e:
+            self.scanners = []
+            self.scanner_lbl.config(text="স্ক্যানার খোঁজা যায়নি", foreground="#c00")
+            return
+        names = [n for _, n in self.scanners]
+        self.scanner_cb["values"] = names
+        if not names:
+            self.scanner_var.set("")
+            self.scanner_lbl.config(text="কোনো স্ক্যানার পাওয়া যায়নি", foreground="#c00")
+            return
+        # আগে বাছা স্ক্যানার থাকলে সেটিই রাখি; একটিমাত্র থাকলে নিজে থেকে বাছি
+        if self.session.name in names:
+            self.scanner_var.set(self.session.name)
+        elif len(names) == 1:
+            self.scanner_var.set(names[0])
+            self._on_scanner()
+        self.scanner_lbl.config(text=f"{len(names)}টি পাওয়া গেছে", foreground="#0a7d2c")
+
+    def _on_scanner(self, _=None):
+        for did, name in self.scanners:
+            if name == self.scanner_var.get():
+                self.session.select(did, name)
+                self.scanner_lbl.config(text="✔ নির্বাচিত", foreground="#0a7d2c")
+                return
 
     def _tab_edit(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -261,18 +434,52 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ স্ক্যান / ওপেন
     def do_scan(self):
+        if not self.session.device_id:
+            self.refresh_scanners()
+            if not self.session.device_id:
+                messagebox.showinfo("স্ক্যানার", "ডান পাশের 'স্ক্যান' ট্যাব থেকে আগে একটি স্ক্যানার বেছে নিন।\n"
+                                    "(স্ক্যানার চালু ও যুক্ত আছে কিনা দেখে 'রিফ্রেশ' চাপুন)")
+                return
+        prof = self._current_profile()
+        self.config(cursor="watch")
+        self.status.config(text="স্ক্যান হচ্ছে... অপেক্ষা করুন")
+        self.update()
         try:
-            img = T.scan_wia()
+            imgs = self.session.scan(prof)
         except ImportError:
+            self.config(cursor="")
             messagebox.showerror("ত্রুটি", "pywin32 ইনস্টল নেই। শুধু Windows এ স্ক্যান কাজ করবে।\npip install pywin32")
             return
         except Exception as e:
+            self.config(cursor="")
+            self.session.disconnect()   # পরের চেষ্টায় নতুন করে সংযোগ
             messagebox.showerror(
                 "স্ক্যান ব্যর্থ",
-                f"স্ক্যানার পাওয়া যায়নি বা ত্রুটি হয়েছে।\n\n• স্ক্যানার চালু ও USB/নেটওয়ার্কে যুক্ত আছে কিনা দেখুন\n• প্রস্তুতকারকের ড্রাইভার ইনস্টল করুন\n\nবিস্তারিত: {e}")
+                f"স্ক্যান করা যায়নি।\n\n• স্ক্যানার চালু ও যুক্ত আছে কিনা দেখুন\n• ফিডারে কাগজ আছে কিনা দেখুন (ফিডার মোডে)\n• কাগজের সাইজ/DPI কমিয়ে চেষ্টা করুন\n\nবিস্তারিত: {e}")
+            self.redraw()
             return
-        if img is not None:
+        self.config(cursor="")
+        for img in imgs:
+            try:
+                img = self._post_scan(img, prof)
+            except Exception:
+                pass
             self.add_page(img)
+        if not imgs:
+            self.redraw()
+
+    @staticmethod
+    def _post_scan(img, prof):
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        if prof.get("auto_crop"):
+            d = T.auto_document(img)
+            if d is not None:
+                img = d
+        if prof.get("deskew"):
+            ang, img = T.deskew(img)
+        if prof.get("clean"):
+            img = T.scan_clean(img, bw=(prof.get("color") == "সাদা-কালো"))
+        return img
 
     def do_open(self):
         paths = filedialog.askopenfilenames(
