@@ -2,20 +2,17 @@
 import io
 import json
 import os
-import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageOps, ImageTk
+from PIL import Image, ImageEnhance, ImageOps, ImageTk
 
 import imgtools as T
 
 Image.MAX_IMAGE_PIXELS = None
 HANDLE = 7
 DPI_VALUES = ["100", "150", "200", "300", "400", "600", "1200"]
-ASPECTS = {"Free": None, "Original": "original", "1:1": 1.0, "4:3": 4 / 3, "3:4": 3 / 4, "3:2": 3 / 2,
-           "2:3": 2 / 3, "16:9": 16 / 9, "A4 portrait": 210 / 297, "A4 landscape": 297 / 210,
-           "Passport 35:45": 35 / 45}
+DEFAULT_SIZES = {"Passport": [413, 531], "Photo": [300, 300], "Signature": [300, 80]}
 
 
 def valid_dpi(value, fallback=200):
@@ -25,16 +22,12 @@ def valid_dpi(value, fallback=200):
         return fallback
 
 
-def parse_ratio(text):
-    """Return width/height as a float, "original", or None (free)."""
-    text = text.strip()
-    if text in ASPECTS:
-        return ASPECTS[text]
-    try:
-        w, h = (float(v) for v in text.split(":"))
-        return w / h if 0.05 <= w / h <= 20 else None
-    except (ValueError, ZeroDivisionError):
-        return None
+def parse_size(width, height):
+    """(w, h) in pixels; a blank or invalid side is None."""
+    def one(v):
+        v = str(v).strip()
+        return int(v) if v.isdigit() and 1 <= int(v) <= 30000 else None
+    return one(width), one(height)
 
 
 def center_crop(im, ratio):
@@ -79,11 +72,8 @@ class App(tk.Tk):
         self.pages = []          # each: {"orig": PIL, "cur": PIL}
         self.idx = -1
         self.history = []        # undo stack (current page)
-        self.mode = "crop"       # crop | erase
         self.crop_box = None     # in canvas coordinates (x0,y0,x1,y1)
         self.drag = None
-        self.erase_mask = None   # L mask the size of the original image
-        self.brush = tk.IntVar(value=25)
         self.zoom = 1.0
         self.off = (0, 0)
         self.tkimg = None
@@ -145,8 +135,6 @@ class App(tk.Tk):
         nb.pack(fill="both", expand=True, padx=4, pady=4)
         self._tab_scan(nb)
         self._tab_edit(nb)
-        self._tab_ai(nb)
-        self._tab_resize(nb)
 
     # ------------------------------------------------------------ scan tab and profiles
     PROFILE_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ScanStudio", "profiles.json")
@@ -167,6 +155,8 @@ class App(tk.Tk):
         if not isinstance(data, dict):
             data = {}
         data["default_dpi"] = valid_dpi(data.get("default_dpi"))
+        if not isinstance(data.get("sizes"), dict):
+            data["sizes"] = {k: list(v) for k, v in DEFAULT_SIZES.items()}
         return data
 
     def _save_settings(self):
@@ -222,6 +212,19 @@ class App(tk.Tk):
         tab = ttk.Frame(nb)
         nb.add(tab, text="📷 Scan")
         ttk.Button(tab, text="📷  Start Scan", command=self.do_scan).pack(side="bottom", fill="x", padx=8, pady=6, ipady=6)
+        self.tsize = tk.StringVar(value="500")
+        self.tunit = tk.StringVar(value="KB")
+        box = ttk.LabelFrame(tab, text="Save by File Size", padding=4)
+        box.pack(side="bottom", fill="x", padx=8)
+        r = ttk.Frame(box)
+        r.pack(fill="x")
+        ttk.Label(r, text="Max size", width=11).pack(side="left")
+        ttk.Entry(r, textvariable=self.tsize, width=8).pack(side="left")
+        ttk.Combobox(r, textvariable=self.tunit, values=["KB", "MB"], width=4, state="readonly").pack(side="left", padx=4)
+        r = ttk.Frame(box)
+        r.pack(fill="x", pady=(4, 0))
+        ttk.Button(r, text="📉 Save JPG", command=lambda: self.save_jpg(use_limit=True)).pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text="📉 Save PDF", command=lambda: self.save_pdf(use_limit=True)).pack(side="left", fill="x", expand=True, padx=(4, 0))
         holder = ttk.Frame(tab)
         holder.pack(fill="both", expand=True)
         f = self._scrollable(holder)
@@ -285,39 +288,44 @@ class App(tk.Tk):
         check("Auto straighten (Deskew)", self.p_deskew)
         check("Remove shadows / clean", self.p_clean)
 
-        # --- crop
-        title("Crop")
-        check("Auto document crop after scan", self.p_crop)
+        # crop settings belong to the profile; their controls are on the Edit tab
         self.p_use_area = tk.BooleanVar(value=False)
-        check("Crop to saved area after scan", self.p_use_area)
-        r = row()
-        ttk.Button(r, text="✂ Crop Now", command=self.apply_crop).pack(side="left")
-        ttk.Button(r, text="Clear", command=self.clear_crop).pack(side="left", padx=4)
-        r = row()
-        ttk.Button(r, text="📌 Remember Area", command=self.remember_area).pack(side="left")
-        self.area_lbl = ttk.Label(r, text="", foreground="#666")
-        self.area_lbl.pack(side="left", padx=6)
+        self.area_var = tk.StringVar()
 
-        # --- aspect ratio
-        title("Aspect Ratio")
-        self.aspect = tk.StringVar(value="Free")
-        cb = combo("Ratio (W:H)", self.aspect, list(ASPECTS), "normal")
-        cb.bind("<<ComboboxSelected>>", lambda e: self.clear_crop())
-        self.p_auto_ratio = tk.BooleanVar(value=False)
-        check("Crop to this ratio after scan", self.p_auto_ratio)
-        ttk.Button(row(), text="Apply Ratio Now (center)", command=self.apply_ratio).pack(side="left")
-        ttk.Label(f, text="Mouse selection follows this ratio. You can type your own, e.g. 5:7",
+        # --- size in pixels (sets the aspect ratio too)
+        title("Aspect Ratio / Resize (pixels)")
+        self.cur_lbl = ttk.Label(f, text="Image: -", foreground="#666")
+        self.cur_lbl.pack(anchor="w")
+        self.size_var = tk.StringVar()
+        self.size_cb = combo("Saved size", self.size_var, [])
+        self.size_cb.bind("<<ComboboxSelected>>", self._on_size)
+        self.rw = tk.StringVar()
+        self.rh = tk.StringVar()
+        for label, var in [("Width (px)", self.rw), ("Height (px)", self.rh)]:
+            ttk.Entry(row(label), textvariable=var, width=8).pack(side="left")
+            var.trace_add("write", lambda *a: self._size_changed())
+        r = row()
+        ttk.Button(r, text="💾 Save Size", command=self.save_size).pack(side="left")
+        ttk.Button(r, text="Delete", command=self.delete_size).pack(side="left", padx=4)
+        ttk.Button(r, text="Free", width=5, command=self.free_size).pack(side="left")
+        r = row()
+        ttk.Button(r, text="✂ Crop + Resize", command=self.apply_size).pack(side="left")
+        ttk.Button(r, text="Resize Only", command=self.resize_px).pack(side="left", padx=4)
+        self.p_auto_size = tk.BooleanVar(value=False)
+        check("Crop + Resize to this after scan", self.p_auto_size)
+        self.pct = tk.StringVar(value="50")
+        r = row("Percent %")
+        ttk.Entry(r, textvariable=self.pct, width=8).pack(side="left")
+        ttk.Button(r, text="Apply", command=self.resize_pct).pack(side="left", padx=4)
+        ttk.Label(f, text="With Width and Height filled, the mouse selection keeps that shape. "
+                          "Resize Only with one side blank keeps the image's proportions.",
                   foreground="#666", wraplength=250).pack(anchor="w")
+        self._refresh_sizes()
 
         # --- file size
-        title("File Size")
+        title("File Settings")
         self.p_limit = tk.BooleanVar(value=False)
-        check("Limit size when saving", self.p_limit)
-        self.tsize = tk.StringVar(value="500")
-        self.tunit = tk.StringVar(value="KB")
-        r = row("Max size")
-        ttk.Entry(r, textvariable=self.tsize, width=8).pack(side="left")
-        ttk.Combobox(r, textvariable=self.tunit, values=["KB", "MB"], width=4, state="readonly").pack(side="left", padx=4)
+        check("Top Save buttons also use Max size", self.p_limit)
         self.quality = tk.IntVar(value=92)
         r = row("JPG quality")
         self.qlabel = ttk.Label(r, text="92", width=3)
@@ -352,9 +360,11 @@ class App(tk.Tk):
         self.p_clean.set(bool(p.get("clean", False)))
         self.saved_area = p.get("crop_area")
         self.p_use_area.set(bool(p.get("use_area", False)))
-        self.area_lbl.config(text="✔ Saved" if self.saved_area else "Not set")
-        self.aspect.set(p.get("aspect", "Free"))
-        self.p_auto_ratio.set(bool(p.get("auto_ratio", False)))
+        self.area_var.set("✔ Saved" if self.saved_area else "Not set")
+        self.rw.set(str(p.get("width") or ""))
+        self.rh.set(str(p.get("height") or ""))
+        self.p_auto_size.set(bool(p.get("auto_size", False)))
+        self._refresh_sizes()
         self.p_limit.set(bool(p.get("limit", False)))
         self.tsize.set(str(p.get("max_size", "500")))
         self.tunit.set(p.get("unit", "KB"))
@@ -369,8 +379,9 @@ class App(tk.Tk):
                 "source": self.p_source.get(), "use_dialog": self.p_dialog.get(),
                 "auto_crop": self.p_crop.get(), "deskew": self.p_deskew.get(),
                 "clean": self.p_clean.get(), "crop_area": self.saved_area,
-                "use_area": self.p_use_area.get(), "aspect": self.aspect.get().strip() or "Free",
-                "auto_ratio": self.p_auto_ratio.get(), "limit": self.p_limit.get(),
+                "use_area": self.p_use_area.get(), "width": parse_size(self.rw.get(), self.rh.get())[0],
+                "height": parse_size(self.rw.get(), self.rh.get())[1],
+                "auto_size": self.p_auto_size.get(), "limit": self.p_limit.get(),
                 "max_size": self.tsize.get().strip(), "unit": self.tunit.get(),
                 "quality": self.quality.get(), "pdf_page": self.pdfsize.get()}
 
@@ -456,6 +467,23 @@ class App(tk.Tk):
     def _tab_edit(self, nb):
         f = ttk.Frame(nb, padding=8)
         nb.add(f, text="Edit")
+
+        ttk.Label(f, text="Crop", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Drag the mouse over the image to select an area", foreground="#666").pack(anchor="w")
+        r = ttk.Frame(f)
+        r.pack(fill="x", pady=2)
+        ttk.Button(r, text="✂ Crop Now", command=self.apply_crop).pack(side="left")
+        ttk.Button(r, text="Clear", command=self.clear_crop).pack(side="left", padx=4)
+        r = ttk.Frame(f)
+        r.pack(fill="x", pady=2)
+        ttk.Button(r, text="📌 Remember Area", command=self.remember_area).pack(side="left")
+        ttk.Label(r, textvariable=self.area_var, foreground="#666", wraplength=130).pack(side="left", padx=6)
+        ttk.Checkbutton(f, text="Auto document crop after scan", variable=self.p_crop).pack(anchor="w")
+        ttk.Checkbutton(f, text="Crop to saved area after scan", variable=self.p_use_area).pack(anchor="w")
+        ttk.Label(f, text="To keep these in a profile, press Save on the Scan tab",
+                  foreground="#666", wraplength=250).pack(anchor="w")
+        ttk.Separator(f).pack(fill="x", pady=8)
+
         ttk.Label(f, text="Rotate / Flip", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
@@ -484,57 +512,6 @@ class App(tk.Tk):
         r.pack(fill="x", pady=2)
         ttk.Button(r, text="Grayscale", command=lambda: self.apply(lambda im: ImageOps.grayscale(im).convert("RGB"))).pack(side="left")
         ttk.Button(r, text="Invert", command=lambda: self.apply(lambda im: ImageOps.invert(im.convert("RGB")))).pack(side="left", padx=2)
-
-    def _tab_ai(self, nb):
-        f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="🤖 AI Tools")
-        def b(text, cmd, tip):
-            ttk.Button(f, text=text, command=cmd).pack(fill="x", pady=(8, 0))
-            ttk.Label(f, text=tip, foreground="#666", wraplength=250).pack(anchor="w")
-        b("📐 Auto Document Crop", lambda: self.ai(T.auto_document, "Document corners not found. Works best when the paper contrasts with the background."),
-          "Finds the paper in the photo and straightens its four corners")
-        b("📏 Auto Straighten (Deskew)", self.ai_deskew, "Straightens a crooked scan using the text lines")
-        b("🧹 Clean Scan (remove shadows)", lambda: self.ai(T.scan_clean), "Whitens the paper and sharpens the text")
-        b("⚫ Black & White Document", lambda: self.ai(lambda im: T.scan_clean(im, bw=True)), "Best for small file sizes")
-        b("✨ Auto Enhance", lambda: self.ai(T.auto_enhance), "Improves contrast and sharpness of color images")
-        b("🔇 Reduce Noise", lambda: self.ai(T.denoise), "Reduces grain/noise (takes a moment)")
-        b("🔍 2x Upscale & Sharpen", lambda: self.ai(T.upscale2x), "Doubles the resolution")
-        b("🖼 Remove Background (AI)", lambda: self.ai(T.remove_background), "Neural model, works offline. Needs models/u2net.onnx")
-        ttk.Separator(f).pack(fill="x", pady=10)
-        ttk.Button(f, text="🪄 Magic Eraser On/Off", command=self.toggle_erase).pack(fill="x")
-        ttk.Label(f, text="Turn on, paint over what you want removed, then press the button below",
-                  foreground="#666", wraplength=250).pack(anchor="w")
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=2)
-        ttk.Label(row, text="Brush").pack(side="left")
-        ttk.Scale(row, from_=5, to=100, variable=self.brush).pack(side="left", fill="x", expand=True)
-        ttk.Button(f, text="Erase (Inpaint)", command=self.do_erase).pack(fill="x")
-
-    def _tab_resize(self, nb):
-        f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="Resize")
-        ttk.Label(f, text="By pixels", font=("", 10, "bold")).pack(anchor="w")
-        self.rw = tk.StringVar()
-        self.rh = tk.StringVar()
-        self.keep = tk.BooleanVar(value=True)
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Label(r, text="Width").pack(side="left")
-        ttk.Entry(r, textvariable=self.rw, width=7).pack(side="left", padx=2)
-        ttk.Label(r, text="Height").pack(side="left")
-        ttk.Entry(r, textvariable=self.rh, width=7).pack(side="left", padx=2)
-        ttk.Checkbutton(f, text="Keep aspect ratio", variable=self.keep).pack(anchor="w")
-        self.rw.trace_add("write", lambda *a: self._link("w"))
-        self.rh.trace_add("write", lambda *a: self._link("h"))
-        self._linking = False
-        ttk.Button(f, text="Apply Pixel Resize", command=self.resize_px).pack(fill="x", pady=2)
-
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Label(r, text="Percent %").pack(side="left")
-        self.pct = tk.StringVar(value="50")
-        ttk.Entry(r, textvariable=self.pct, width=5).pack(side="left", padx=2)
-        ttk.Button(r, text="Apply", command=self.resize_pct).pack(side="left")
 
     def _bind_keys(self):
         self.bind("<Control-z>", lambda e: self.undo())
@@ -648,9 +625,9 @@ class App(tk.Tk):
         if prof.get("use_area") and area:
             w, h = img.size
             img = img.crop((round(area[0] * w), round(area[1] * h), round(area[2] * w), round(area[3] * h)))
-        ratio = parse_ratio(prof.get("aspect", "Free"))
-        if prof.get("auto_ratio") and isinstance(ratio, float):
-            img = center_crop(img, ratio)
+        w, h = prof.get("width"), prof.get("height")
+        if prof.get("auto_size") and w and h:
+            img = center_crop(img, w / h).resize((w, h), Image.LANCZOS)
         return img
 
     def do_open(self):
@@ -690,13 +667,12 @@ class App(tk.Tk):
 
     def after_change(self, fit=False):
         self.crop_box = None
-        self.erase_mask = None
         self.reset_sliders(redraw=False)
         if self.idx >= 0:
             self.refresh_list()
-            w, h = self.cur.size
-            self.rw.set(str(w)) if not self._linking else None
-            self.rh.set(str(h)) if not self._linking else None
+            self.cur_lbl.config(text=f"Image: {self.cur.width} × {self.cur.height} px")
+        else:
+            self.cur_lbl.config(text="Image: -")
         self.redraw()
 
     # ------------------------------------------------------------ canvas
@@ -712,8 +688,10 @@ class App(tk.Tk):
         self.off = ((cw - nw) // 2, (ch - nh) // 2)
         self.tkimg = ImageTk.PhotoImage(img.resize((nw, nh), Image.BILINEAR))
         c.create_image(*self.off, anchor="nw", image=self.tkimg)
-        self.status.config(text=f"{self.cur.width}×{self.cur.height} px   |   Zoom {int(self.zoom * 100)}%   |   Mode: {'Eraser' if self.mode == 'erase' else 'Crop'}")
-        if self.crop_box and self.mode == "crop":
+        self.status.config(text=f"{self.cur.width}×{self.cur.height} px   |   Zoom {int(self.zoom * 100)}%")
+        if self.crop_box:
+            a0, b0, a1, b1 = self._selection_px()
+            self.status.config(text=f"{self.status.cget('text')}   |   Selection: {a1 - a0} × {b1 - b0} px")
             x0, y0, x1, y1 = self.crop_box
             c.create_rectangle(x0, y0, x1, y1, outline="#00e5ff", width=2, dash=(4, 3))
             for hx, hy in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]:
@@ -732,11 +710,6 @@ class App(tk.Tk):
     def _press(self, e):
         if self.idx < 0:
             return
-        if self.mode == "erase":
-            if self.erase_mask is None:
-                self.erase_mask = Image.new("L", self.cur.size, 0)
-            self._paint(e)
-            return
         x, y = self._clamp(e.x, e.y)
         if self.crop_box:
             x0, y0, x1, y1 = self.crop_box
@@ -752,9 +725,6 @@ class App(tk.Tk):
 
     def _motion(self, e):
         if self.idx < 0:
-            return
-        if self.mode == "erase":
-            self._paint(e)
             return
         if not self.drag:
             return
@@ -774,8 +744,61 @@ class App(tk.Tk):
         self.redraw()
 
     def _ratio(self):
-        ratio = parse_ratio(self.aspect.get())
-        return self.cur.width / self.cur.height if ratio == "original" else ratio
+        w, h = parse_size(self.rw.get(), self.rh.get())
+        return w / h if w and h else None
+
+    def _selection_px(self):
+        x0, y0, x1, y1 = self.crop_box
+        a, b = self._to_img(x0, y0), self._to_img(x1, y1)
+        return a + b
+
+    def _size_changed(self):
+        if self.crop_box:        # the old selection no longer has the right shape
+            self.clear_crop()
+
+    def _refresh_sizes(self):
+        self.size_names = {f"{n} ({w} × {h} px)": n for n, (w, h) in self.settings["sizes"].items()}
+        self.size_cb["values"] = list(self.size_names)
+        now = parse_size(self.rw.get(), self.rh.get())
+        self.size_var.set(next((t for t, n in self.size_names.items() if tuple(self.settings["sizes"][n]) == now), ""))
+
+    def _on_size(self, _=None):
+        label = self.size_var.get()
+        w, h = self.settings["sizes"][self.size_names[label]]
+        self.rw.set(str(w))
+        self.rh.set(str(h))
+        self.size_var.set(label)
+
+    def free_size(self):
+        self.rw.set("")
+        self.rh.set("")
+        self.size_var.set("")
+        self.p_auto_size.set(False)
+
+    def save_size(self):
+        w, h = parse_size(self.rw.get(), self.rh.get())
+        if not (w and h) and self.crop_box:      # nothing typed: take the size of the selection
+            x0, y0, x1, y1 = self._selection_px()
+            w, h = x1 - x0, y1 - y0
+        if not (w and h):
+            messagebox.showinfo("Save Size", "Enter Width and Height, or select an area on the image first.")
+            return
+        from tkinter import simpledialog
+        name = simpledialog.askstring("Save Size", f"Name for {w} × {h} px:", parent=self)
+        if not name or not name.strip():
+            return
+        self.settings["sizes"][name.strip()] = [w, h]
+        self._save_settings()
+        self.rw.set(str(w))
+        self.rh.set(str(h))
+        self._refresh_sizes()
+
+    def delete_size(self):
+        name = self.size_names.get(self.size_var.get())
+        if name and messagebox.askyesno("Delete", f"Delete saved size '{name}'?"):
+            del self.settings["sizes"][name]
+            self._save_settings()
+            self._refresh_sizes()
 
     def _box(self, sx, sy, x, y):
         """Selection from the fixed corner (sx, sy) towards the mouse, keeping the aspect ratio."""
@@ -792,18 +815,11 @@ class App(tk.Tk):
 
     def _release(self, e):
         self.drag = None
-        if self.mode == "crop" and self.crop_box:
+        if self.crop_box:
             x0, y0, x1, y1 = self.crop_box
             if x1 - x0 < 5 or y1 - y0 < 5:
                 self.crop_box = None
                 self.redraw()
-
-    def _paint(self, e):
-        ix, iy = self._to_img(e.x, e.y)
-        r = max(1, int(self.brush.get() / self.zoom / 2))
-        ImageDraw.Draw(self.erase_mask).ellipse((ix - r, iy - r, ix + r, iy + r), fill=255)
-        rr = self.brush.get() / 2
-        self.canvas.create_oval(e.x - rr, e.y - rr, e.x + rr, e.y + rr, fill="#ff2d55", outline="", stipple="gray50")
 
     # ------------------------------------------------------------ crop
     def apply_crop(self):
@@ -821,14 +837,16 @@ class App(tk.Tk):
         self.pages[self.idx]["cur"] = self.cur.crop((a[0], a[1], b[0], b[1]))
         self.after_change(fit=True)
 
-    def apply_ratio(self):
+    def apply_size(self):
+        """Crop to the selection (or the centre) in the chosen shape, then resize to exact pixels."""
         if self.idx < 0:
             return
-        ratio = self._ratio()
-        if not ratio:
-            messagebox.showinfo("Aspect Ratio", "Choose a ratio first (for example 4:3).")
+        w, h = parse_size(self.rw.get(), self.rh.get())
+        if not (w and h):
+            messagebox.showinfo("Crop + Resize", "Enter both Width and Height in pixels.")
             return
-        self.apply(lambda im: center_crop(im, ratio))
+        area = self._selection_px() if self.crop_box else None
+        self.apply(lambda im: center_crop(im.crop(area) if area else im, w / h).resize((w, h), Image.LANCZOS))
 
     def remember_area(self):
         if self.idx < 0 or not self.crop_box:
@@ -839,7 +857,7 @@ class App(tk.Tk):
         w, h = self.cur.size
         self.saved_area = [a[0] / w, a[1] / h, b[0] / w, b[1] / h]
         self.p_use_area.set(True)
-        self.area_lbl.config(text="✔ Press Save to keep")
+        self.area_var.set("✔ Save the profile to keep it")
 
     def clear_crop(self):
         self.crop_box = None
@@ -881,87 +899,17 @@ class App(tk.Tk):
         if redraw:
             self.redraw()
 
-    # ------------------------------------------------------------ AI
-    def ai(self, fn, fail_msg=None):
-        if self.idx < 0:
-            messagebox.showinfo("AI", "Open or scan an image first.")
-            return
-        src = self.cur.copy()
-        self.config(cursor="watch")
-        self.status.config(text="Processing... please wait")
-        result = {}
-
-        def work():
-            try:
-                result["img"] = fn(src)
-            except Exception as ex:
-                result["err"] = str(ex)
-
-        def poll():
-            if t.is_alive():
-                self.after(100, poll)
-                return
-            self.config(cursor="")
-            if "err" in result:
-                messagebox.showerror("AI error", result["err"])
-                self.redraw()
-            elif result.get("img") is None:
-                messagebox.showinfo("No result", fail_msg or "No result was produced.")
-                self.redraw()
-            else:
-                self.push()
-                if result["img"].width == src.width * 2:   # 2x upscale keeps the paper size
-                    self.pages[self.idx]["dpi"] = min(2400, self.pages[self.idx]["dpi"] * 2)
-                self.pages[self.idx]["cur"] = result["img"].convert("RGB")
-                self.after_change(fit=True)
-
-        t = threading.Thread(target=work, daemon=True)
-        t.start()
-        poll()
-
-    def ai_deskew(self):
-        def f(im):
-            ang, out = T.deskew(im)
-            return out if ang else None
-        self.ai(f, "The image is already straight; nothing to change.")
-
-    def toggle_erase(self):
-        self.mode = "erase" if self.mode == "crop" else "crop"
-        self.crop_box = None
-        self.erase_mask = None
-        self.canvas.config(cursor="circle" if self.mode == "erase" else "crosshair")
-        self.redraw()
-
-    def do_erase(self):
-        if self.idx < 0 or self.erase_mask is None:
-            messagebox.showinfo("Eraser", "Turn the eraser on and paint over the area to remove first.")
-            return
-        mask = self.erase_mask
-        self.ai(lambda im: T.inpaint(im, mask))
-
     # ------------------------------------------------------------ resize
-    def _link(self, which):
-        if self._linking or self.idx < 0 or not self.keep.get():
-            return
-        self._linking = True
-        try:
-            w, h = self.cur.size
-            if which == "w" and self.rw.get().isdigit():
-                self.rh.set(str(max(1, round(int(self.rw.get()) * h / w))))
-            elif which == "h" and self.rh.get().isdigit():
-                self.rw.set(str(max(1, round(int(self.rh.get()) * w / h))))
-        finally:
-            self._linking = False
-
     def resize_px(self):
         if self.idx < 0:
             return
-        try:
-            w, h = int(self.rw.get()), int(self.rh.get())
-            assert 1 <= w <= 30000 and 1 <= h <= 30000
-        except Exception:
-            messagebox.showerror("Error", "Enter a valid width and height (whole numbers).")
+        w, h = parse_size(self.rw.get(), self.rh.get())
+        if not (w or h):
+            messagebox.showerror("Error", "Enter Width or Height in pixels.")
             return
+        cw, ch = self.cur.size
+        w = w or max(1, round(h * cw / ch))
+        h = h or max(1, round(w * ch / cw))
         self.apply(lambda im: im.resize((w, h), Image.LANCZOS))
 
     def resize_pct(self):
@@ -982,9 +930,9 @@ class App(tk.Tk):
             return False
         return True
 
-    def _size_limit(self):
+    def _size_limit(self, use_limit=False):
         """Bytes allowed, 0 for no limit, None if the entry is invalid."""
-        if not self.p_limit.get():
+        if not (use_limit or self.p_limit.get()):
             return 0
         try:
             tgt = float(self.tsize.get())
@@ -995,10 +943,10 @@ class App(tk.Tk):
             return None
         return limit
 
-    def save_jpg(self):
+    def save_jpg(self, use_limit=False):
         if not self._need_image():
             return
-        limit = self._size_limit()
+        limit = self._size_limit(use_limit)
         if limit is None:
             return
         path = filedialog.asksaveasfilename(defaultextension=".jpg", filetypes=[("JPEG", "*.jpg")], initialfile="scan.jpg")
@@ -1027,11 +975,11 @@ class App(tk.Tk):
         self.config(cursor="")
         messagebox.showinfo("Saved", f"{path}\nSize: {self._fmt(len(data))}{note}")
 
-    def save_pdf(self):
+    def save_pdf(self, use_limit=False):
         if not self.pages:
             messagebox.showinfo("Save", "There are no pages.")
             return
-        limit = self._size_limit()
+        limit = self._size_limit(use_limit)
         if limit is None:
             return
         path = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")], initialfile="scan.pdf")
