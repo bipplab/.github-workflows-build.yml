@@ -12,6 +12,61 @@ import imgtools as T
 
 Image.MAX_IMAGE_PIXELS = None
 HANDLE = 7
+DPI_VALUES = ["100", "150", "200", "300", "400", "600", "1200"]
+ASPECTS = {"Free": None, "Original": "original", "1:1": 1.0, "4:3": 4 / 3, "3:4": 3 / 4, "3:2": 3 / 2,
+           "2:3": 2 / 3, "16:9": 16 / 9, "A4 portrait": 210 / 297, "A4 landscape": 297 / 210,
+           "Passport 35:45": 35 / 45}
+
+
+def valid_dpi(value, fallback=200):
+    try:
+        return max(50, min(1200, int(float(value))))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def parse_ratio(text):
+    """Return width/height as a float, "original", or None (free)."""
+    text = text.strip()
+    if text in ASPECTS:
+        return ASPECTS[text]
+    try:
+        w, h = (float(v) for v in text.split(":"))
+        return w / h if 0.05 <= w / h <= 20 else None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def center_crop(im, ratio):
+    w, h = im.size
+    if w / h > ratio:
+        nw = max(1, round(h * ratio))
+        x = (w - nw) // 2
+        return im.crop((x, 0, x + nw, h))
+    nh = max(1, round(w / ratio))
+    y = (h - nh) // 2
+    return im.crop((0, y, w, y + nh))
+
+
+def pdf_bytes(imgs, dpi, quality):
+    buf = io.BytesIO()
+    imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=float(dpi), quality=quality)
+    return buf.getvalue()
+
+
+def pdf_within(imgs, dpi, limit):
+    """Lower quality, then resolution (page size stays the same), until the whole PDF fits."""
+    scale = 1.0
+    while True:
+        small = imgs if scale == 1.0 else [
+            im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.LANCZOS) for im in imgs]
+        for quality in (92, 80, 68, 55, 42, 32):
+            data = pdf_bytes(small, dpi * scale, quality)
+            if len(data) <= limit:
+                return data
+        if scale < 0.2:
+            return data
+        scale *= 0.82
 
 
 class App(tk.Tk):
@@ -35,6 +90,8 @@ class App(tk.Tk):
 
         self.session = T.ScannerSession()   # a scanner chosen once stays for the whole session
         self.scanners = []                  # [(device_id, name)]
+        self.saved_area = None              # crop area kept in a profile, as fractions of the page
+        self.settings = self._load_settings()
         self.profiles = self._load_profiles()
         self._build_ui()
         self._bind_keys()
@@ -93,11 +150,32 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ scan tab and profiles
     PROFILE_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ScanStudio", "profiles.json")
+    SETTINGS_FILE = os.path.join(os.path.dirname(PROFILE_FILE), "settings.json")
     DEFAULT_PROFILES = {
-        "Document A4 - B&W 200dpi": {"color": "Black & White", "dpi": 200, "paper": "A4", "source": "Flatbed (glass)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": True},
-        "Document A4 - Color 200dpi": {"color": "Color", "dpi": 200, "paper": "A4", "source": "Flatbed (glass)", "use_dialog": False, "auto_crop": False, "deskew": True, "clean": False},
-        "Photo 4x6 - 300dpi": {"color": "Color", "dpi": 300, "paper": "Photo 4x6", "source": "Flatbed (glass)", "use_dialog": False, "auto_crop": False, "deskew": False, "clean": False},
+        "Document A4 - B&W": {"color": "Black & White", "dpi": "Default", "paper": "A4", "source": "Flatbed (glass)", "deskew": True, "clean": True},
+        "Document A4 - Color": {"color": "Color", "dpi": "Default", "paper": "A4", "source": "Flatbed (glass)", "deskew": True},
+        "Photo 4x6 - 300dpi": {"color": "Color", "dpi": 300, "paper": "Photo 4x6", "source": "Flatbed (glass)"},
     }
+
+    def _load_settings(self):
+        data = {}
+        try:
+            with open(self.SETTINGS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            pass
+        if not isinstance(data, dict):
+            data = {}
+        data["default_dpi"] = valid_dpi(data.get("default_dpi"))
+        return data
+
+    def _save_settings(self):
+        try:
+            os.makedirs(os.path.dirname(self.SETTINGS_FILE), exist_ok=True)
+            with open(self.SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, indent=2)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not save settings: {e}")
 
     def _load_profiles(self):
         try:
@@ -117,105 +195,222 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Error", f"Could not save profile: {e}")
 
+    def _scrollable(self, parent):
+        canvas = tk.Canvas(parent, highlightthickness=0, width=300)
+        bar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, padding=8)
+        win = canvas.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def wheel(e):
+            if inner.winfo_reqheight() > canvas.winfo_height():
+                canvas.yview_scroll(-1 if (e.delta > 0 or e.num == 4) else 1, "units")
+
+        events = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+        parent.bind("<Enter>", lambda e: [self.bind_all(ev, wheel) for ev in events])
+        parent.bind("<Leave>", lambda e: [self.unbind_all(ev) for ev in events])
+        # the wheel should scroll the panel, not silently change a drop-down value
+        for ev in events:
+            self.unbind_class("TCombobox", ev)
+        return inner
+
     def _tab_scan(self, nb):
-        f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="📷 Scan")
+        tab = ttk.Frame(nb)
+        nb.add(tab, text="📷 Scan")
+        ttk.Button(tab, text="📷  Start Scan", command=self.do_scan).pack(side="bottom", fill="x", padx=8, pady=6, ipady=6)
+        holder = ttk.Frame(tab)
+        holder.pack(fill="both", expand=True)
+        f = self._scrollable(holder)
 
-        ttk.Label(f, text="Scanner (choose once)", font=("", 10, "bold")).pack(anchor="w")
-        self.scanner_var = tk.StringVar()
-        self.scanner_cb = ttk.Combobox(f, textvariable=self.scanner_var, state="readonly")
-        self.scanner_cb.pack(fill="x", pady=2)
-        self.scanner_cb.bind("<<ComboboxSelected>>", self._on_scanner)
-        r = ttk.Frame(f)
-        r.pack(fill="x")
-        ttk.Button(r, text="🔄 Refresh", command=self.refresh_scanners).pack(side="left")
-        self.scanner_lbl = ttk.Label(r, text="", foreground="#0a7d2c")
-        self.scanner_lbl.pack(side="left", padx=6)
+        def title(text):
+            ttk.Separator(f).pack(fill="x", pady=(8, 4))
+            ttk.Label(f, text=text, font=("", 10, "bold")).pack(anchor="w")
 
-        ttk.Separator(f).pack(fill="x", pady=8)
-        ttk.Label(f, text="Scan Profile", font=("", 10, "bold")).pack(anchor="w")
+        def row(label=None):
+            r = ttk.Frame(f)
+            r.pack(fill="x", pady=1)
+            if label:
+                ttk.Label(r, text=label, width=11).pack(side="left")
+            return r
+
+        def combo(label, var, values, state="readonly"):
+            c = ttk.Combobox(row(label), textvariable=var, values=values, state=state, width=12)
+            c.pack(side="left", fill="x", expand=True)
+            return c
+
+        def check(text, var):
+            ttk.Checkbutton(f, text=text, variable=var).pack(anchor="w")
+
+        # --- profile
+        ttk.Label(f, text="Profile", font=("", 10, "bold")).pack(anchor="w")
         self.profile_var = tk.StringVar()
         self.profile_cb = ttk.Combobox(f, textvariable=self.profile_var, state="readonly")
         self.profile_cb.pack(fill="x", pady=2)
         self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile)
+        r = row()
+        for text, cmd in [("💾 Save", self.save_profile), ("✏ Rename", self.rename_profile), ("🗑 Delete", self.delete_profile)]:
+            ttk.Button(r, text=text, command=cmd, width=8).pack(side="left", padx=(0, 3))
+
+        # --- scanner and scan settings
+        title("Scan")
+        self.scanner_var = tk.StringVar()
+        self.scanner_cb = combo("Scanner", self.scanner_var, [])
+        self.scanner_cb.bind("<<ComboboxSelected>>", self._on_scanner)
+        r = row()
+        ttk.Button(r, text="🔄 Refresh", command=self.refresh_scanners).pack(side="left")
+        self.scanner_lbl = ttk.Label(r, text="", foreground="#0a7d2c")
+        self.scanner_lbl.pack(side="left", padx=6)
 
         self.p_color = tk.StringVar(value="Color")
-        self.p_dpi = tk.StringVar(value="200")
+        self.p_dpi = tk.StringVar(value="Default")
         self.p_paper = tk.StringVar(value="A4")
         self.p_source = tk.StringVar(value="Flatbed (glass)")
         self.p_dialog = tk.BooleanVar(value=False)
         self.p_crop = tk.BooleanVar(value=False)
         self.p_deskew = tk.BooleanVar(value=False)
         self.p_clean = tk.BooleanVar(value=False)
+        combo("Color", self.p_color, list(T.COLOR_MODES))
+        combo("DPI", self.p_dpi, ["Default"] + DPI_VALUES, "normal")
+        self.default_dpi = tk.StringVar(value=str(self.settings["default_dpi"]))
+        r = row("Default DPI")
+        ttk.Combobox(r, textvariable=self.default_dpi, values=DPI_VALUES, width=6).pack(side="left")
+        ttk.Button(r, text="Set", width=5, command=self.set_default_dpi).pack(side="left", padx=4)
+        combo("Paper", self.p_paper, list(T.PAPER_INCH))
+        combo("Source", self.p_source, list(T.SOURCES))
+        check("Use the scanner's own dialog", self.p_dialog)
+        check("Auto straighten (Deskew)", self.p_deskew)
+        check("Remove shadows / clean", self.p_clean)
 
-        def row(label, widget):
-            r = ttk.Frame(f)
-            r.pack(fill="x", pady=1)
-            ttk.Label(r, text=label, width=9).pack(side="left")
-            widget(r).pack(side="left", fill="x", expand=True)
-        row("Color", lambda p: ttk.Combobox(p, textvariable=self.p_color, values=list(T.COLOR_MODES), state="readonly"))
-        row("DPI", lambda p: ttk.Combobox(p, textvariable=self.p_dpi, values=["100", "150", "200", "300", "400", "600", "1200"]))
-        row("Paper", lambda p: ttk.Combobox(p, textvariable=self.p_paper, values=list(T.PAPER_INCH), state="readonly"))
-        row("Source", lambda p: ttk.Combobox(p, textvariable=self.p_source, values=list(T.SOURCES), state="readonly"))
-        ttk.Checkbutton(f, text="Use the scanner's own dialog (ignores settings above)", variable=self.p_dialog).pack(anchor="w", pady=(4, 0))
-        ttk.Label(f, text="Automatically after scanning:", foreground="#666").pack(anchor="w", pady=(6, 0))
-        ttk.Checkbutton(f, text="Auto document crop", variable=self.p_crop).pack(anchor="w")
-        ttk.Checkbutton(f, text="Auto straighten (Deskew)", variable=self.p_deskew).pack(anchor="w")
-        ttk.Checkbutton(f, text="Remove shadows / clean", variable=self.p_clean).pack(anchor="w")
+        # --- crop
+        title("Crop")
+        check("Auto document crop after scan", self.p_crop)
+        self.p_use_area = tk.BooleanVar(value=False)
+        check("Crop to saved area after scan", self.p_use_area)
+        r = row()
+        ttk.Button(r, text="✂ Crop Now", command=self.apply_crop).pack(side="left")
+        ttk.Button(r, text="Clear", command=self.clear_crop).pack(side="left", padx=4)
+        r = row()
+        ttk.Button(r, text="📌 Remember Area", command=self.remember_area).pack(side="left")
+        self.area_lbl = ttk.Label(r, text="", foreground="#666")
+        self.area_lbl.pack(side="left", padx=6)
 
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=6)
-        ttk.Button(r, text="💾 Save Profile", command=self.save_profile).pack(side="left")
-        ttk.Button(r, text="🗑 Delete", command=self.delete_profile).pack(side="left", padx=4)
+        # --- aspect ratio
+        title("Aspect Ratio")
+        self.aspect = tk.StringVar(value="Free")
+        cb = combo("Ratio (W:H)", self.aspect, list(ASPECTS), "normal")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.clear_crop())
+        self.p_auto_ratio = tk.BooleanVar(value=False)
+        check("Crop to this ratio after scan", self.p_auto_ratio)
+        ttk.Button(row(), text="Apply Ratio Now (center)", command=self.apply_ratio).pack(side="left")
+        ttk.Label(f, text="Mouse selection follows this ratio. You can type your own, e.g. 5:7",
+                  foreground="#666", wraplength=250).pack(anchor="w")
 
-        big = ttk.Button(f, text="📷  Start Scan", command=self.do_scan)
-        big.pack(fill="x", pady=(8, 0), ipady=6)
-        ttk.Label(f, text="Scanning repeatedly will not ask for the scanner again",
-                  foreground="#666", wraplength=250).pack(anchor="w", pady=2)
-        self._refresh_profile_list(select=next(iter(self.profiles)))
+        # --- file size
+        title("File Size")
+        self.p_limit = tk.BooleanVar(value=False)
+        check("Limit size when saving", self.p_limit)
+        self.tsize = tk.StringVar(value="500")
+        self.tunit = tk.StringVar(value="KB")
+        r = row("Max size")
+        ttk.Entry(r, textvariable=self.tsize, width=8).pack(side="left")
+        ttk.Combobox(r, textvariable=self.tunit, values=["KB", "MB"], width=4, state="readonly").pack(side="left", padx=4)
+        self.quality = tk.IntVar(value=92)
+        r = row("JPG quality")
+        self.qlabel = ttk.Label(r, text="92", width=3)
+        self.qlabel.pack(side="right")
+        ttk.Scale(r, from_=30, to=100, variable=self.quality).pack(side="left", fill="x", expand=True)
+        self.quality.trace_add("write", lambda *a: self.qlabel.config(text=str(self.quality.get())))
+        self.pdfsize = tk.StringVar(value="Same as image")
+        combo("PDF page", self.pdfsize, ["Same as image", "A4"])
+        ttk.Label(f, text="JPG: limit is for the page. PDF: limit is for the whole file.",
+                  foreground="#666", wraplength=250).pack(anchor="w")
+
+        last = self.settings.get("last_profile")
+        self._refresh_profile_list(select=last if last in self.profiles else next(iter(self.profiles)))
 
     def _refresh_profile_list(self, select=None):
-        names = list(self.profiles)
-        self.profile_cb["values"] = names
+        self.profile_cb["values"] = list(self.profiles)
         if select and select in self.profiles:
             self.profile_var.set(select)
             self._apply_profile(self.profiles[select])
+            if self.settings.get("last_profile") != select:
+                self.settings["last_profile"] = select
+                self._save_settings()
 
     def _apply_profile(self, p):
         self.p_color.set(p.get("color", "Color"))
-        self.p_dpi.set(str(p.get("dpi", 200)))
+        self.p_dpi.set(str(p.get("dpi", "Default")))
         self.p_paper.set(p.get("paper", "A4"))
         self.p_source.set(p.get("source", "Flatbed (glass)"))
         self.p_dialog.set(bool(p.get("use_dialog", False)))
         self.p_crop.set(bool(p.get("auto_crop", False)))
         self.p_deskew.set(bool(p.get("deskew", False)))
         self.p_clean.set(bool(p.get("clean", False)))
+        self.saved_area = p.get("crop_area")
+        self.p_use_area.set(bool(p.get("use_area", False)))
+        self.area_lbl.config(text="✔ Saved" if self.saved_area else "Not set")
+        self.aspect.set(p.get("aspect", "Free"))
+        self.p_auto_ratio.set(bool(p.get("auto_ratio", False)))
+        self.p_limit.set(bool(p.get("limit", False)))
+        self.tsize.set(str(p.get("max_size", "500")))
+        self.tunit.set(p.get("unit", "KB"))
+        self.quality.set(int(p.get("quality", 92)))
+        self.pdfsize.set(p.get("pdf_page", "Same as image"))
+        self.clear_crop()
 
     def _current_profile(self):
-        try:
-            dpi = max(50, min(1200, int(self.p_dpi.get())))
-        except ValueError:
-            dpi = 200
+        dpi = self.p_dpi.get().strip()
+        dpi = valid_dpi(dpi) if dpi.lower() not in ("", "default") else "Default"
         return {"color": self.p_color.get(), "dpi": dpi, "paper": self.p_paper.get(),
                 "source": self.p_source.get(), "use_dialog": self.p_dialog.get(),
                 "auto_crop": self.p_crop.get(), "deskew": self.p_deskew.get(),
-                "clean": self.p_clean.get()}
+                "clean": self.p_clean.get(), "crop_area": self.saved_area,
+                "use_area": self.p_use_area.get(), "aspect": self.aspect.get().strip() or "Free",
+                "auto_ratio": self.p_auto_ratio.get(), "limit": self.p_limit.get(),
+                "max_size": self.tsize.get().strip(), "unit": self.tunit.get(),
+                "quality": self.quality.get(), "pdf_page": self.pdfsize.get()}
+
+    def set_default_dpi(self):
+        dpi = valid_dpi(self.default_dpi.get(), self.settings["default_dpi"])
+        self.default_dpi.set(str(dpi))
+        self.settings["default_dpi"] = dpi
+        self._save_settings()
+        messagebox.showinfo("Default DPI", f"Default DPI is now {dpi}.\nIt is used when a profile's DPI is 'Default'.")
 
     def _on_profile(self, _=None):
-        p = self.profiles.get(self.profile_var.get())
-        if p:
-            self._apply_profile(p)
+        self._refresh_profile_list(select=self.profile_var.get())
+
+    def _ask_name(self, title, initial):
+        from tkinter import simpledialog
+        name = simpledialog.askstring(title, "Profile name:", initialvalue=initial, parent=self)
+        return name.strip() if name else ""
 
     def save_profile(self):
-        from tkinter import simpledialog
-        name = simpledialog.askstring("Save Profile", "Profile name (same name updates it):",
-                                      initialvalue=self.profile_var.get(), parent=self)
-        if not name or not name.strip():
+        name = self._ask_name("Save Profile", self.profile_var.get())
+        if not name:
             return
-        name = name.strip()
+        if name in self.profiles and name != self.profile_var.get() and not messagebox.askyesno(
+                "Save Profile", f"Replace the existing profile '{name}'?"):
+            return
         self.profiles[name] = self._current_profile()
         self._save_profiles()
         self._refresh_profile_list(select=name)
+
+    def rename_profile(self):
+        old = self.profile_var.get()
+        new = self._ask_name("Rename Profile", old)
+        if old not in self.profiles or not new or new == old:
+            return
+        if new in self.profiles:
+            messagebox.showerror("Rename Profile", "A profile with that name already exists.")
+            return
+        self.profiles = {new if k == old else k: v for k, v in self.profiles.items()}
+        self._save_profiles()
+        self._refresh_profile_list(select=new)
 
     def delete_profile(self):
         name = self.profile_var.get()
@@ -261,13 +456,6 @@ class App(tk.Tk):
     def _tab_edit(self, nb):
         f = ttk.Frame(nb, padding=8)
         nb.add(f, text="Edit")
-        ttk.Label(f, text="Crop", font=("", 10, "bold")).pack(anchor="w")
-        ttk.Label(f, text="Drag the mouse over the image to select an area", foreground="#666").pack(anchor="w")
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Button(r, text="✂ Crop", command=self.apply_crop).pack(side="left")
-        ttk.Button(r, text="Clear Selection", command=self.clear_crop).pack(side="left", padx=4)
-
         ttk.Label(f, text="Rotate / Flip", font=("", 10, "bold")).pack(anchor="w", pady=(10, 0))
         r = ttk.Frame(f)
         r.pack(fill="x", pady=2)
@@ -324,7 +512,7 @@ class App(tk.Tk):
 
     def _tab_resize(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="Resize / Save")
+        nb.add(f, text="Resize")
         ttk.Label(f, text="By pixels", font=("", 10, "bold")).pack(anchor="w")
         self.rw = tk.StringVar()
         self.rh = tk.StringVar()
@@ -348,41 +536,6 @@ class App(tk.Tk):
         ttk.Entry(r, textvariable=self.pct, width=5).pack(side="left", padx=2)
         ttk.Button(r, text="Apply", command=self.resize_pct).pack(side="left")
 
-        ttk.Separator(f).pack(fill="x", pady=8)
-        ttk.Label(f, text="By file size (JPG)", font=("", 10, "bold")).pack(anchor="w")
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Label(r, text="Max").pack(side="left")
-        self.tsize = tk.StringVar(value="500")
-        ttk.Entry(r, textvariable=self.tsize, width=8).pack(side="left", padx=2)
-        self.tunit = tk.StringVar(value="KB")
-        ttk.Combobox(r, textvariable=self.tunit, values=["KB", "MB"], width=4, state="readonly").pack(side="left")
-        ttk.Button(f, text="📉 Save JPG at this size", command=self.save_jpg_size).pack(fill="x", pady=2)
-        ttk.Label(f, text="Lowers quality first, then resolution if needed",
-                  foreground="#666", wraplength=250).pack(anchor="w")
-
-        ttk.Separator(f).pack(fill="x", pady=8)
-        ttk.Label(f, text="Save Settings", font=("", 10, "bold")).pack(anchor="w")
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Label(r, text="JPG quality").pack(side="left")
-        self.quality = tk.IntVar(value=92)
-        ttk.Scale(r, from_=30, to=100, variable=self.quality).pack(side="left", fill="x", expand=True)
-        self.qlabel = ttk.Label(r, text="92", width=3)
-        self.qlabel.pack(side="left")
-        self.quality.trace_add("write", lambda *a: self.qlabel.config(text=str(self.quality.get())))
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Label(r, text="PDF page size").pack(side="left")
-        self.pdfsize = tk.StringVar(value="Same as image")
-        ttk.Combobox(r, textvariable=self.pdfsize, values=["Same as image", "A4"], width=10, state="readonly").pack(side="left", padx=2)
-        r = ttk.Frame(f)
-        r.pack(fill="x", pady=2)
-        ttk.Label(r, text="PDF max size (optional)").pack(side="left")
-        self.pdfmax = tk.StringVar(value="")
-        ttk.Entry(r, textvariable=self.pdfmax, width=6).pack(side="left", padx=2)
-        ttk.Label(r, text="MB").pack(side="left")
-
     def _bind_keys(self):
         self.bind("<Control-z>", lambda e: self.undo())
         self.bind("<Control-s>", lambda e: self.save_jpg())
@@ -393,9 +546,15 @@ class App(tk.Tk):
     def cur(self):
         return self.pages[self.idx]["cur"] if self.idx >= 0 else None
 
-    def add_page(self, img):
+    def add_page(self, img, dpi=None):
+        if not dpi:
+            try:
+                dpi = float(img.info.get("dpi", (0, 0))[0])
+            except (TypeError, ValueError, IndexError):
+                dpi = 0
+            dpi = valid_dpi(dpi) if dpi >= 50 else self.settings["default_dpi"]
         img = ImageOps.exif_transpose(img).convert("RGB")
-        self.pages.append({"orig": img.copy(), "cur": img})
+        self.pages.append({"orig": img.copy(), "cur": img, "dpi": dpi})
         self.idx = len(self.pages) - 1
         self.refresh_list()
         self.history.clear()
@@ -441,6 +600,8 @@ class App(tk.Tk):
                                     "(Make sure it is on and connected, then press Refresh)")
                 return
         prof = self._current_profile()
+        if prof["dpi"] == "Default":
+            prof["dpi"] = self.settings["default_dpi"]
         self.config(cursor="watch")
         self.status.config(text="Scanning... please wait")
         self.update()
@@ -460,11 +621,15 @@ class App(tk.Tk):
             return
         self.config(cursor="")
         for img in imgs:
+            # with the scanner's own dialog the DPI is whatever the scanner reports
+            dpi = prof["dpi"]
+            if prof["use_dialog"] and img.info.get("dpi", (0, 0))[0] >= 50:
+                dpi = valid_dpi(round(float(img.info["dpi"][0])))
             try:
                 img = self._post_scan(img, prof)
             except Exception:
                 pass
-            self.add_page(img)
+            self.add_page(img, dpi)
         if not imgs:
             self.redraw()
 
@@ -479,6 +644,13 @@ class App(tk.Tk):
             ang, img = T.deskew(img)
         if prof.get("clean"):
             img = T.scan_clean(img, bw=(prof.get("color") == "Black & White"))
+        area = prof.get("crop_area")
+        if prof.get("use_area") and area:
+            w, h = img.size
+            img = img.crop((round(area[0] * w), round(area[1] * h), round(area[2] * w), round(area[3] * h)))
+        ratio = parse_ratio(prof.get("aspect", "Free"))
+        if prof.get("auto_ratio") and isinstance(ratio, float):
+            img = center_crop(img, ratio)
         return img
 
     def do_open(self):
@@ -570,7 +742,7 @@ class App(tk.Tk):
             x0, y0, x1, y1 = self.crop_box
             for name, hx, hy in [("tl", x0, y0), ("tr", x1, y0), ("bl", x0, y1), ("br", x1, y1)]:
                 if abs(e.x - hx) <= HANDLE * 2 and abs(e.y - hy) <= HANDLE * 2:
-                    self.drag = ("resize", name)
+                    self.drag = ("new", x1 if "l" in name else x0, y1 if "t" in name else y0)
                     return
             if x0 < e.x < x1 and y0 < e.y < y1:
                 self.drag = ("move", x, y)
@@ -588,31 +760,35 @@ class App(tk.Tk):
             return
         x, y = self._clamp(e.x, e.y)
         k = self.drag[0]
+        l, t = self.off
+        r, b = l + int(self.cur.width * self.zoom), t + int(self.cur.height * self.zoom)
         if k == "new":
-            sx, sy = self.drag[1], self.drag[2]
-            self.crop_box = (min(sx, x), min(sy, y), max(sx, x), max(sy, y))
+            self.crop_box = self._box(self.drag[1], self.drag[2], x, y)
         elif k == "move":
             dx, dy = x - self.drag[1], y - self.drag[2]
             x0, y0, x1, y1 = self.crop_box
-            l, t = self.off
-            r, b = l + int(self.cur.width * self.zoom), t + int(self.cur.height * self.zoom)
             dx = max(l - x0, min(r - x1, dx))
             dy = max(t - y0, min(b - y1, dy))
             self.crop_box = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
             self.drag = ("move", x, y)
-        elif k == "resize":
-            x0, y0, x1, y1 = self.crop_box
-            n = self.drag[1]
-            if "l" in n: x0 = x
-            if "r" in n: x1 = x
-            if "t" in n: y0 = y
-            if "b" in n: y1 = y
-            self.crop_box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-            self.drag = ("resize", n)
-            # fix the handle name if it flipped
-            ax0, ay0, ax1, ay1 = self.crop_box
-            self.drag = ("resize", n)
         self.redraw()
+
+    def _ratio(self):
+        ratio = parse_ratio(self.aspect.get())
+        return self.cur.width / self.cur.height if ratio == "original" else ratio
+
+    def _box(self, sx, sy, x, y):
+        """Selection from the fixed corner (sx, sy) towards the mouse, keeping the aspect ratio."""
+        ratio = self._ratio()
+        if ratio:
+            dirx, diry = (1 if x >= sx else -1), (1 if y >= sy else -1)
+            l, t = self.off
+            r, b = l + int(self.cur.width * self.zoom), t + int(self.cur.height * self.zoom)
+            maxw = (r - sx) if dirx > 0 else (sx - l)
+            maxh = (b - sy) if diry > 0 else (sy - t)
+            w = min(max(abs(x - sx), abs(y - sy) * ratio), maxw, maxh * ratio)
+            x, y = sx + dirx * w, sy + diry * w / ratio
+        return (min(sx, x), min(sy, y), max(sx, x), max(sy, y))
 
     def _release(self, e):
         self.drag = None
@@ -644,6 +820,26 @@ class App(tk.Tk):
         self.push()
         self.pages[self.idx]["cur"] = self.cur.crop((a[0], a[1], b[0], b[1]))
         self.after_change(fit=True)
+
+    def apply_ratio(self):
+        if self.idx < 0:
+            return
+        ratio = self._ratio()
+        if not ratio:
+            messagebox.showinfo("Aspect Ratio", "Choose a ratio first (for example 4:3).")
+            return
+        self.apply(lambda im: center_crop(im, ratio))
+
+    def remember_area(self):
+        if self.idx < 0 or not self.crop_box:
+            messagebox.showinfo("Crop", "First drag the mouse over the image to select an area.")
+            return
+        x0, y0, x1, y1 = self.crop_box
+        a, b = self._to_img(x0, y0), self._to_img(x1, y1)
+        w, h = self.cur.size
+        self.saved_area = [a[0] / w, a[1] / h, b[0] / w, b[1] / h]
+        self.p_use_area.set(True)
+        self.area_lbl.config(text="✔ Press Save to keep")
 
     def clear_crop(self):
         self.crop_box = None
@@ -714,6 +910,8 @@ class App(tk.Tk):
                 self.redraw()
             else:
                 self.push()
+                if result["img"].width == src.width * 2:   # 2x upscale keeps the paper size
+                    self.pages[self.idx]["dpi"] = min(2400, self.pages[self.idx]["dpi"] * 2)
                 self.pages[self.idx]["cur"] = result["img"].convert("RGB")
                 self.after_change(fit=True)
 
@@ -784,80 +982,89 @@ class App(tk.Tk):
             return False
         return True
 
+    def _size_limit(self):
+        """Bytes allowed, 0 for no limit, None if the entry is invalid."""
+        if not self.p_limit.get():
+            return 0
+        try:
+            tgt = float(self.tsize.get())
+            limit = int(tgt * (1024 * 1024 if self.tunit.get() == "MB" else 1024))
+            assert limit > 0
+        except Exception:
+            messagebox.showerror("Error", "Enter a valid maximum file size.")
+            return None
+        return limit
+
     def save_jpg(self):
         if not self._need_image():
+            return
+        limit = self._size_limit()
+        if limit is None:
             return
         path = filedialog.asksaveasfilename(defaultextension=".jpg", filetypes=[("JPEG", "*.jpg")], initialfile="scan.jpg")
         if not path:
             return
-        data = T.jpeg_bytes(self.cur, self.quality.get(), dpi=300)
-        with open(path, "wb") as f:
-            f.write(data)
-        messagebox.showinfo("Saved", f"{path}\nSize: {self._fmt(len(data))}")
-
-    def save_jpg_size(self):
-        if not self._need_image():
-            return
-        try:
-            tgt = float(self.tsize.get())
-            assert tgt > 0
-        except Exception:
-            messagebox.showerror("Error", "Enter a valid size.")
-            return
-        tgt_bytes = int(tgt * (1024 * 1024 if self.tunit.get() == "MB" else 1024))
-        path = filedialog.asksaveasfilename(defaultextension=".jpg", filetypes=[("JPEG", "*.jpg")], initialfile="scan_small.jpg")
-        if not path:
-            return
+        dpi = self.pages[self.idx]["dpi"]
         self.config(cursor="watch")
         self.update()
-        data, size = T.compress_to_size(self.cur, tgt_bytes, dpi=300)
-        self.config(cursor="")
-        with open(path, "wb") as f:
-            f.write(data)
         note = ""
-        if size != self.cur.size:
-            note = f"\n(Resolution was reduced to {size[0]}×{size[1]} to fit the size)"
-        if len(data) > tgt_bytes:
-            note += "\n⚠ Could not reach such a small size."
+        try:
+            data = T.jpeg_bytes(self.cur, self.quality.get(), dpi=dpi)
+            if limit and len(data) > limit:
+                data, size = T.compress_to_size(self.cur, limit, dpi=dpi)
+                if size != self.cur.size:
+                    small = self.cur.resize(size, Image.LANCZOS)
+                    data, size = T.compress_to_size(small, limit, dpi=max(1, round(dpi * size[0] / self.cur.width)))
+                    note = f"\n(Resolution was reduced to {size[0]}×{size[1]} to fit the size)"
+                if len(data) > limit:
+                    note += "\n⚠ Could not reach such a small size."
+            with open(path, "wb") as f:
+                f.write(data)
+        except Exception as e:
+            self.config(cursor="")
+            messagebox.showerror("Error", str(e))
+            return
+        self.config(cursor="")
         messagebox.showinfo("Saved", f"{path}\nSize: {self._fmt(len(data))}{note}")
 
     def save_pdf(self):
         if not self.pages:
             messagebox.showinfo("Save", "There are no pages.")
             return
+        limit = self._size_limit()
+        if limit is None:
+            return
         path = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")], initialfile="scan.pdf")
         if not path:
             return
         self.config(cursor="watch")
         self.update()
-        imgs = [p["cur"].convert("RGB") for p in self.pages]
-        limit = None
         try:
-            if self.pdfmax.get().strip():
-                limit = float(self.pdfmax.get()) * 1024 * 1024
-        except ValueError:
-            pass
-        try:
-            if limit:
-                per = limit / len(imgs) * 0.93
-                imgs = [Image.open(io.BytesIO(T.compress_to_size(im, int(per))[0])) for im in imgs]
-                q = 100
-            else:
-                q = self.quality.get()
-            if self.pdfsize.get() == "A4":
-                imgs = [self._fit_a4(im) for im in imgs]
-            imgs[0].save(path, "PDF", save_all=True, append_images=imgs[1:], resolution=200.0, quality=q)
+            # a PDF is written with one DPI, so bring every page to the highest one
+            dpi = max(p["dpi"] for p in self.pages)
+            imgs = []
+            for p in self.pages:
+                im = p["cur"].convert("RGB")
+                k = dpi / p["dpi"]
+                if k != 1:
+                    im = im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS)
+                if self.pdfsize.get() == "A4":
+                    im = self._fit_a4(im, dpi)
+                imgs.append(im)
+            data = pdf_within(imgs, dpi, limit) if limit else pdf_bytes(imgs, dpi, self.quality.get())
+            with open(path, "wb") as f:
+                f.write(data)
         except Exception as e:
             self.config(cursor="")
             messagebox.showerror("Error", str(e))
             return
         self.config(cursor="")
-        sz = os.path.getsize(path)
-        messagebox.showinfo("Saved", f"{path}\n{len(imgs)} page(s), size: {self._fmt(sz)}")
+        note = "\n⚠ Could not reach such a small size." if limit and len(data) > limit else ""
+        messagebox.showinfo("Saved", f"{path}\n{len(imgs)} page(s), size: {self._fmt(len(data))}{note}")
 
     @staticmethod
-    def _fit_a4(im):
-        W, H = 1654, 2339  # A4 at 200 DPI
+    def _fit_a4(im, dpi):
+        W, H = round(8.27 * dpi), round(11.69 * dpi)
         if im.width > im.height:
             W, H = H, W
         im = im.copy()
